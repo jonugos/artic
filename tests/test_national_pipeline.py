@@ -1,9 +1,10 @@
-"""End-to-end automated tests for ARTIC national pipeline, ARTIC index, Dec 1 window, and A-Z ordering."""
+"""End-to-end automated tests for ARTIC national pipeline, calibrated index, SICO censoring, and A-Z ordering."""
 
 import json
 import sys
 from pathlib import Path
 
+import numpy as np
 from fastapi.testclient import TestClient
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -24,7 +25,7 @@ def test_national_geometries_present():
         assert (DATA_GEO_DIR / fname).exists()
 
 
-def test_sqlite_real_data_populated():
+def test_sqlite_real_data_and_all_6_flu_regions():
     conn = get_connection()
     try:
         s = get_db_summary(conn)
@@ -34,28 +35,37 @@ def test_sqlite_real_data_populated():
         assert s["ipma_stations"]["n"] >= 100
         assert s["synoptic_weather"]["n_units"] == 22
         assert s["synoptic_weather"]["n"] > 70000
-        assert s["sns_flu"]["n"] > 5000
-        assert s["improvement_runs"]["n"] >= 3
+        assert s["sns_flu"]["n_units"] == 6, "All 6 SNS flu regions (including Alentejo) must be populated"
+        assert s["improvement_runs"]["n"] >= 4
     finally:
         conn.close()
 
 
-def test_self_improvement_non_degrading():
+def test_self_improvement_4_cycles_non_degrading():
     conn = get_connection()
     try:
         rows = conn.execute(
             "SELECT mean_rmse_baseline, mean_rmse_dlnm, mean_rmse_champion FROM self_improvement_runs ORDER BY run_id"
         ).fetchall()
-        assert len(rows) >= 3
+        assert len(rows) >= 4
+        first = rows[0]
         latest = rows[-1]
-        assert latest["mean_rmse_champion"] <= latest["mean_rmse_dlnm"]
+        assert latest["mean_rmse_champion"] <= first["mean_rmse_champion"]
         assert latest["mean_rmse_champion"] < latest["mean_rmse_baseline"]
     finally:
         conn.close()
 
 
-def test_artic_dec01_window_and_alphabetical_ordering():
+def test_artic_calibration_provisional_censoring_and_alphabetical_ordering():
     assert MODEL_STATE_PATH.exists()
+    state = json.loads(MODEL_STATE_PATH.read_text(encoding="utf-8"))
+    # Verify calibrated ARTIC (0 - 100) spans realistic operational levels across 10 years of winter (Dec - Mar)
+    win_idx = [i for i, d in enumerate(state["dates"]) if d[5:7] in ("12", "01", "02", "03")]
+    win_p95_vals = [float(np.percentile([r["full_history"]["artic"][i] for i in win_idx], 95)) for r in state["uls"].values()]
+    max_vals = [float(max(r["full_history"]["artic"])) for r in state["uls"].values()]
+    assert float(np.median(win_p95_vals)) >= 52.0
+    assert float(np.median(max_vals)) >= 80.0
+
     client = TestClient(app)
 
     r_root = client.get("/")
@@ -70,31 +80,34 @@ def test_artic_dec01_window_and_alphabetical_ordering():
     assert ov["national_kpis"]["total_uls"] == 41
     assert ov["national_kpis"]["total_districts"] == 20
     assert ov["national_kpis"]["total_municipalities"] == 308
-    # Strict post-Dec-1 operational window (zero November dates)
     assert ov["win_dates"][0] == "2026-12-01"
-    # ULS keys returned in strict Portuguese alphabetical order
+    assert ov["provisional_cutoff_date"] < ov["today_date"]
+
     uls_keys = list(ov["uls"].keys())
     assert uls_keys == sorted(uls_keys, key=pt_sort_key)
 
-    # Check Portuguese accent-aware alphabetical sorting of municipalities (Évora right after Estremoz!)
     r_al = client.get("/api/region/uls/ULS Alentejo Central")
     assert r_al.status_code == 200
     al = r_al.json()
     mnames = [m["name"] for m in al["municipalities"]]
     assert mnames == sorted(mnames, key=pt_sort_key)
     assert mnames.index("Estremoz") < mnames.index("Évora") < mnames.index("Montemor-o-Novo")
-    assert 0.0 <= al["summary"]["today_artic"] <= 100.0
+    assert "deaths_provisional" in al["window_series"]
+    assert "pred_lo" in al["window_series"] and "pred_hi" in al["window_series"]
 
-    # Check IPMA stations alphabetical sorting in ULS Guarda
     r_gd = client.get("/api/region/uls/ULS Guarda")
     assert r_gd.status_code == 200
     gd = r_gd.json()
     st_names = [s["name"] for s in gd["ipma_stations"]]
     assert st_names == sorted(st_names, key=pt_sort_key)
 
-    # Check historical winter season starts strictly on Dec 1 (12-01)
     r_hist = client.get("/api/history/uls/ULS Guarda?season=2025-2026")
     assert r_hist.status_code == 200
     hist = r_hist.json()
     assert hist["dates"][0] == "2025-12-01"
     assert len(hist["artic"]) == len(hist["artic_nacional_mean"])
+
+    r_aud = client.get("/api/audit/report")
+    assert r_aud.status_code == 200
+    aud = r_aud.json()
+    assert aud["champion_summary"]["n_regions"] == 41

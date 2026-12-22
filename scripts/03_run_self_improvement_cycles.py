@@ -1,4 +1,4 @@
-"""Step 3: Execute multi-cycle autonomous Champion-Challenger self-improvement benchmark."""
+"""Step 3: Execute 4-cycle autonomous multi-family Champion-Challenger self-improvement benchmark."""
 
 import json
 import sys
@@ -14,26 +14,47 @@ from artic_pt.learning.self_improver import run_champion_challenger_cycle
 def main() -> None:
     conn = get_connection()
     try:
+        conn.execute("DELETE FROM self_improvement_runs")
+        conn.commit()
         cycles = [
             {
-                "cycle_label": "cycle_1_baseline_dlnm",
+                "cycle_label": "cycle_1_classic_dlnm",
                 "ridge_lambda": 12.0,
+                "tune_lambda_cv": False,
+                "recency_half_life_yr": None,
+                "include_dow": False,
+                "tune_ar_cv": False,
                 "enable_hybrid_lgbm": False,
-                "lgbm_blend_weight": 0.0,
                 "use_ipma_bias": False,
             },
             {
-                "cycle_label": "cycle_2_tuned_dlnm_ipma_bias",
-                "ridge_lambda": 6.0,
+                "cycle_label": "cycle_2_recency_adaptive_ridge",
+                "ridge_lambda": 12.0,
+                "tune_lambda_cv": True,
+                "recency_half_life_yr": 4.5,
+                "include_dow": True,
+                "tune_ar_cv": False,
                 "enable_hybrid_lgbm": False,
-                "lgbm_blend_weight": 0.0,
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_3_adaptive_hybrid_lgbm_promoted",
-                "ridge_lambda": 6.0,
+                "cycle_label": "cycle_3_causal_ar_state_calibration",
+                "ridge_lambda": 12.0,
+                "tune_lambda_cv": True,
+                "recency_half_life_yr": 4.5,
+                "include_dow": True,
+                "tune_ar_cv": True,
+                "enable_hybrid_lgbm": False,
+                "use_ipma_bias": True,
+            },
+            {
+                "cycle_label": "cycle_4_champion_multi_family_hybrid",
+                "ridge_lambda": 12.0,
+                "tune_lambda_cv": True,
+                "recency_half_life_yr": 4.5,
+                "include_dow": True,
+                "tune_ar_cv": True,
                 "enable_hybrid_lgbm": True,
-                "lgbm_blend_weight": 0.40,
                 "use_ipma_bias": True,
             },
         ]
@@ -50,7 +71,7 @@ def main() -> None:
             ORDER BY run_id
             """
         ).fetchall()
-        print("\nSelf-Improvement Progression Table:")
+        print("\n4-Cycle Self-Improvement Progression Table:")
         for r in rows:
             print(dict(r))
     finally:

@@ -1,4 +1,4 @@
-"""National Serfling + Two-Kink Distributed-Lag Non-Linear Model & ARTIC (0 - 100) Risk Index.
+"""National Serfling + Two-Kink Distributed-Lag Non-Linear Model & Calibrated ARTIC (0 - 100) Index.
 
 Models all 41 Portuguese Health Regions (39 Mainland ULS + SRS Acores + SESARAM Madeira),
 all 20 Districts/Autonomous Regions, and downscales risk onto all 308 CAOP 2025 Municipalities.
@@ -14,11 +14,11 @@ import pandas as pd
 from scipy.optimize import nnls
 
 from artic_pt.config import (
-    DATA_CACHE_DIR,
-    DATA_GEO_DIR,
     ARTIC_CRITICO,
     ARTIC_ELEVADO,
     ARTIC_MODERADO,
+    DATA_CACHE_DIR,
+    DATA_GEO_DIR,
     MACRO_TO_SNS_FLU_REGION,
     PHENOMENON_HAZARD_BONUS,
     PHENOMENON_LABELS,
@@ -48,6 +48,38 @@ def _haversine_km(lat1: float, lon1: float, lat2: np.ndarray, lon2: np.ndarray) 
     dl = np.radians(lon2 - lon1)
     a = np.sin(dp / 2.0) ** 2 + math.cos(p1) * np.cos(p2) * np.sin(dl / 2.0) ** 2
     return 2.0 * r * np.arcsin(np.sqrt(np.clip(a, 0.0, 1.0)))
+
+
+def detect_provisional_sico_mask(dates: List[str], uls_piv: pd.DataFrame) -> Tuple[np.ndarray, str]:
+    """Identify right-censored provisional SICO registration days (D-1, D-0 or <78% recent median).
+
+    Returns (is_provisional_bool_array, last_consolidated_date_str).
+    """
+    n = len(dates)
+    is_prov = np.zeros(n, dtype=bool)
+    if uls_piv.empty:
+        return is_prov, dates[-1] if dates else ""
+
+    nat_sum = uls_piv.sum(axis=1, min_count=1).to_numpy(dtype=float)
+    obs_idx = np.where(~np.isnan(nat_sum) & (nat_sum > 0))[0]
+    if len(obs_idx) < 20:
+        return is_prov, dates[int(obs_idx[-1])] if len(obs_idx) else ""
+
+    # Always mark the latest 2 observed SICO days as provisional registration lag (D-1, D-0)
+    for idx in obs_idx[-2:]:
+        is_prov[int(idx)] = True
+
+    # Also check up to 5 latest observed days for anomalous right-censoring (<78% of prior 14d median)
+    ref_slice = obs_idx[-19:-5] if len(obs_idx) >= 19 else obs_idx[:-2]
+    med14 = float(np.nanmedian(nat_sum[ref_slice])) if len(ref_slice) else 0.0
+    if med14 > 0:
+        for idx in obs_idx[-5:]:
+            if nat_sum[int(idx)] < 0.78 * med14:
+                is_prov[int(idx)] = True
+
+    cons_idx = np.where((~np.isnan(nat_sum)) & (nat_sum > 0) & (~is_prov))[0]
+    cutoff = dates[int(cons_idx[-1])] if len(cons_idx) else dates[int(obs_idx[-1])]
+    return is_prov, cutoff
 
 
 def classify_phenomenon(
@@ -84,26 +116,50 @@ def classify_phenomenon(
 
 def compute_artic_score(
     pred_excess: np.ndarray,
+    baseline: np.ndarray,
     sigma_r: float,
     tmin_c: np.ndarray,
     p25_cold: float,
+    p08_cold: float,
     phenom_code: np.ndarray,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute composite ARTIC (Índice ARTIC - Alerta de Risco Térmico e Impacto Climático, 0 - 100).
+    cal_mask: Optional[np.ndarray] = None,
+    knots: Optional[Tuple[float, float, float, float]] = None,
+) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float, float, float]]:
+    """Compute empirically calibrated composite ARTIC (0 - 100) risk index.
 
-    Returns (artic, score_epi, h_meteo).
+    Anchors regional winter (Dec - Mar) training quantiles (with physical excess floors)
+    so P50 ~ 22 (Baixo), P82 ~ 35 (Moderado), P95 ~ 60 (Elevado), P99 ~ 80 (Critico).
+    Returns (artic, raw_stress, (q50, q82, q95, q99)).
     """
-    z_epi = np.maximum(0.0, pred_excess) / max(float(sigma_r), 0.5)
-    score_epi = np.where(
-        z_epi <= 1.645,
-        60.0 * (z_epi / 1.645),
-        60.0 + 20.0 * ((z_epi - 1.645) / (2.326 - 1.645)),
-    )
-    cold_anom = np.minimum(10.5, 1.4 * np.maximum(0.0, p25_cold - tmin_c))
+    exc_3d = pd.Series(np.maximum(0.0, pred_excess)).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+    rel_exc = 100.0 * exc_3d / np.maximum(baseline, 0.8)
+    z_spell = exc_3d / max(0.38 * float(sigma_r), 0.35)
     phen_bonus = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phenom_code)
-    h_meteo = cold_anom + phen_bonus
-    artic = np.clip(np.round(0.82 * score_epi + h_meteo, 1), 0.0, 100.0)
-    return artic, score_epi, h_meteo
+    meteo_raw = (
+        0.45 * np.maximum(0.0, p25_cold - tmin_c)
+        + 0.65 * np.maximum(0.0, p08_cold - tmin_c)
+        + 0.45 * phen_bonus
+    )
+    raw_stress = np.nan_to_num(0.62 * z_spell + 0.08 * rel_exc + 0.30 * meteo_raw, nan=0.0, posinf=0.0, neginf=0.0)
+
+    if knots is None:
+        ref = raw_stress[cal_mask] if (cal_mask is not None and int(cal_mask.sum()) >= 60) else raw_stress
+        p50 = float(np.percentile(ref, 50))
+        p82 = float(np.percentile(ref, 82))
+        p95 = float(np.percentile(ref, 95))
+        p99 = float(np.percentile(ref, 99))
+        q50 = max(p50, 0.45)
+        q82 = max(p82, q50 + 0.50, 1.10)
+        q95 = max(p95, q82 + 0.65, 1.90)
+        q99 = max(p99, q95 + 0.75, 2.75)
+        knots = (round(q50, 3), round(q82, 3), round(q95, 3), round(q99, 3))
+    else:
+        q50, q82, q95, q99 = knots
+
+    xp = np.array([0.0, q50, q82, q95, q99, q99 * 1.45], dtype=float)
+    fp = np.array([2.0, 22.0, 35.0, 60.0, 80.0, 98.0], dtype=float)
+    artic = np.clip(np.round(np.interp(raw_stress, xp, fp), 1), 0.0, 100.0)
+    return artic, raw_stress, knots
 
 
 def artic_to_level(val: float) -> int:
@@ -127,7 +183,6 @@ def level_to_label(lvl: int) -> str:
 
 
 def load_synoptic_weather_pivots(conn) -> Dict[str, Any]:
-    """Load synoptic weather table as fast aligned numpy arrays indexed by date x anchor."""
     df = pd.read_sql_query(
         """
         SELECT anchor, date, grid_elev_m, tmin_c, tmax_c, tapp_min_c,
@@ -166,7 +221,6 @@ def load_synoptic_weather_pivots(conn) -> Dict[str, Any]:
 
 
 def compute_ipma_station_bias(conn, weather_pivots: Dict[str, Any], uls_meta: List[Dict[str, Any]]) -> Dict[str, float]:
-    """Compute live temperature bias (IPMA physical station observed 24h min vs NWP downscaled) per ULS."""
     st_df = pd.read_sql_query(
         """
         SELECT station_id, uls, lat, lon, min_temp_24h_c, latest_temp_c
@@ -209,7 +263,6 @@ def downscale_point_weather(
     weather_pivots: Dict[str, Any],
     bias_c: float = 0.0,
 ) -> Dict[str, np.ndarray]:
-    """Gaussian IDW downscaling from 22 synoptic anchors + elevation lapse rate (-0.0062 C/m)."""
     d_km = _haversine_km(lat, lon, weather_pivots["anchor_lats"], weather_pivots["anchor_lons"])
     sigma_km = 70.0
     w = np.exp(-0.5 * (d_km / sigma_km) ** 2)
@@ -243,7 +296,6 @@ def downscale_point_weather(
 
 
 def load_regional_flu_series(conn, dates: List[str]) -> Dict[str, np.ndarray]:
-    """Return aligned daily flu pressure (ili_equiv_index) per macro SNS region."""
     df = pd.read_sql_query(
         "SELECT region, date, ili_equiv_index, ed_resp_pct FROM sns_flu_regional_daily ORDER BY date",
         conn,
@@ -264,12 +316,13 @@ def load_regional_flu_series(conn, dates: List[str]) -> Dict[str, np.ndarray]:
     return out
 
 
-def _harmonic_design(date_dt: pd.DatetimeIndex) -> np.ndarray:
+def _harmonic_design(date_dt: pd.DatetimeIndex) -> Tuple[np.ndarray, np.ndarray]:
     doy = date_dt.dayofyear.to_numpy(dtype=float)
     t_yr = (date_dt.year.to_numpy(dtype=float) - 2020.0) + (doy / 365.25)
     w1 = 2.0 * np.pi * doy / 365.25
     w2 = 4.0 * np.pi * doy / 365.25
-    return np.column_stack([np.ones(len(doy)), t_yr, np.sin(w1), np.cos(w1), np.sin(w2), np.cos(w2)])
+    H = np.column_stack([np.ones(len(doy)), t_yr, np.sin(w1), np.cos(w1), np.sin(w2), np.cos(w2)])
+    return H, t_yr
 
 
 def _build_lag_block(x: np.ndarray, lag_start: int, lag_end: int) -> np.ndarray:
@@ -324,42 +377,99 @@ def build_dlnm_design_matrix(
     return np.column_stack(cols), groups
 
 
+def _compute_causal_ar_offset(
+    deaths: np.ndarray,
+    pred_base_dlnm: np.ndarray,
+    cons_obs_mask: np.ndarray,
+    ar_alpha: float,
+    ar_decay: float = 0.82,
+) -> np.ndarray:
+    """Strictly causal consolidated-SICO residual state calibration (uses [t-9..t-2] only)."""
+    n = len(deaths)
+    if ar_alpha <= 0.0:
+        return np.zeros(n, dtype=float)
+
+    raw_res = np.where(cons_obs_mask, deaths - pred_base_dlnm, np.nan)
+    offsets = np.zeros(n, dtype=float)
+    last_cons_idx = int(np.where(cons_obs_mask)[0][-1]) if np.any(cons_obs_mask) else -1
+    last_state = 0.0
+
+    for t in range(n):
+        if t <= last_cons_idx + 2:
+            lo = max(0, t - 9)
+            hi = max(0, t - 2)
+            win = raw_res[lo : hi + 1]
+            valid = win[~np.isnan(win)]
+            if len(valid) >= 3:
+                # Exponential recency weights within the 8-day consolidated window
+                w = np.power(0.85, np.arange(len(valid) - 1, -1, -1))
+                state = float(np.dot(valid, w) / w.sum())
+                offsets[t] = ar_alpha * state
+                if t == last_cons_idx + 2:
+                    last_state = state
+            else:
+                offsets[t] = 0.0
+        else:
+            lead = t - (last_cons_idx + 2)
+            offsets[t] = ar_alpha * last_state * (ar_decay ** lead)
+    return offsets
+
+
 def fit_serfling_and_dlnm(
     dates: List[str],
     deaths: np.ndarray,
     w: Dict[str, np.ndarray],
     flu: np.ndarray,
     train_mask: Optional[np.ndarray] = None,
-    ridge_lambda: float = 8.0,
+    provisional_mask: Optional[np.ndarray] = None,
+    ridge_lambda: float = 12.0,
+    recency_half_life_yr: Optional[float] = 4.5,
+    include_dow: bool = True,
+    ar_alpha: float = 0.0,
+    ar_decay: float = 0.82,
 ) -> Dict[str, Any]:
-    """Fit Serfling seasonal baseline + penalized NNLS Two-Kink DLNM + ARTIC (0 - 100)."""
+    """Fit recency-weighted Serfling baseline + Two-Kink DLNM + optional causal AR + calibrated ARTIC."""
     dt = pd.to_datetime(dates)
     n = len(dates)
-    valid_obs = ~np.isnan(deaths)
+    prov = provisional_mask if provisional_mask is not None else np.zeros(n, dtype=bool)
+    cons_obs = (~np.isnan(deaths)) & (~prov)
+
     if train_mask is None:
-        train_mask = valid_obs.copy()
+        tr_eff = cons_obs.copy()
     else:
-        train_mask = train_mask & valid_obs
+        tr_eff = train_mask & cons_obs
 
     not_covid = np.ones(n, dtype=bool)
     for c_start, c_end in COVID_EXCLUDE_WINDOWS:
         not_covid &= ~((dt >= pd.Timestamp(c_start)) & (dt <= pd.Timestamp(c_end)))
 
-    H = _harmonic_design(dt)
-    base_mask = train_mask & not_covid
+    H, t_yr = _harmonic_design(dt)
+    base_mask = tr_eff & not_covid
     if int(base_mask.sum()) < 90:
-        base_mask = valid_obs
+        base_mask = cons_obs
 
-    beta_h, *_ = np.linalg.lstsq(H[base_mask], deaths[base_mask], rcond=None)
+    # Exponential recency weights to track 2017 -> 2026 demographic drift
+    max_t = float(np.max(t_yr[base_mask])) if np.any(base_mask) else float(np.max(t_yr))
+    if recency_half_life_yr is not None and recency_half_life_yr > 0:
+        sw_all = np.power(0.5, np.maximum(0.0, max_t - t_yr) / float(recency_half_life_yr))
+    else:
+        sw_all = np.ones(n, dtype=float)
+
+    def _wls(mask_bool: np.ndarray) -> np.ndarray:
+        sw = np.sqrt(sw_all[mask_bool])
+        beta, *_ = np.linalg.lstsq(H[mask_bool] * sw[:, None], deaths[mask_bool] * sw, rcond=None)
+        return beta
+
+    beta_h = _wls(base_mask)
     b0 = np.maximum(0.2, H @ beta_h)
     resid0 = deaths - b0
     months = dt.month.to_numpy()
-    is_winter_m = (months >= 11) | (months <= 3)
+    is_winter_m = (months == 12) | (months <= 3)
     if int(base_mask.sum()) >= 180:
         q82 = float(np.nanpercentile(resid0[base_mask], 82))
         clean_mask = base_mask & (~(is_winter_m & (resid0 > q82)))
         if int(clean_mask.sum()) >= 90:
-            beta_h, *_ = np.linalg.lstsq(H[clean_mask], deaths[clean_mask], rcond=None)
+            beta_h = _wls(clean_mask)
 
     baseline = np.maximum(0.2, H @ beta_h)
     res_base = deaths[base_mask] - baseline[base_mask]
@@ -367,7 +477,19 @@ def fit_serfling_and_dlnm(
     mean_b = float(np.mean(baseline[base_mask])) if len(res_base) > 0 else 2.0
     sigma_r = max(mad_sigma, math.sqrt(max(mean_b, 1.0)), 0.85)
 
-    hist_mask = train_mask if int(train_mask.sum()) > 120 else np.ones(n, dtype=bool)
+    # Centered day-of-week effect (estimated strictly on training set)
+    dow = dt.dayofweek.to_numpy()
+    dow_adj = np.zeros(n, dtype=float)
+    if include_dow and int(base_mask.sum()) >= 140:
+        dow_means = np.zeros(7, dtype=float)
+        for d_i in range(7):
+            m_d = base_mask & (dow == d_i)
+            if int(m_d.sum()) >= 10:
+                dow_means[d_i] = float(np.mean(deaths[m_d] - baseline[m_d]))
+        dow_means -= float(np.mean(dow_means))
+        dow_adj = 0.65 * dow_means[dow]
+
+    hist_mask = tr_eff if int(tr_eff.sum()) > 120 else np.ones(n, dtype=bool)
     p25_cold = float(np.percentile(w["tmin_c"][hist_mask], 25))
     p08_cold = float(np.percentile(w["tmin_c"][hist_mask], 8))
     if p08_cold >= p25_cold - 0.5:
@@ -375,17 +497,19 @@ def fit_serfling_and_dlnm(
 
     X, groups = build_dlnm_design_matrix(w, flu, p25_cold, p08_cold)
 
-    fit_mask = train_mask & not_covid & ((months >= 10) | (months <= 4))
+    fit_mask = tr_eff & not_covid & ((months >= 10) | (months <= 4))
     if int(fit_mask.sum()) < 60:
-        fit_mask = train_mask & not_covid
+        fit_mask = tr_eff & not_covid
 
     X_tr = np.nan_to_num(X[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
-    y_tr = np.nan_to_num(deaths[fit_mask] - baseline[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
+    y_tr = np.nan_to_num(deaths[fit_mask] - baseline[fit_mask] - dow_adj[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
+    sw_fit = np.sqrt(sw_all[fit_mask])
     col_scale = np.maximum(np.std(X_tr, axis=0), 1e-4)
-    X_std = np.nan_to_num(X_tr / col_scale, nan=0.0, posinf=0.0, neginf=0.0)
+    X_std = np.nan_to_num((X_tr / col_scale) * sw_fit[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+    y_std = y_tr * sw_fit
     p = X_std.shape[1]
     X_aug = np.vstack([X_std, math.sqrt(ridge_lambda) * np.eye(p)])
-    y_aug = np.concatenate([y_tr, np.zeros(p)])
+    y_aug = np.concatenate([y_std, np.zeros(p)])
     coef_std, _ = nnls(X_aug, y_aug)
     coef = coef_std / col_scale
 
@@ -393,9 +517,20 @@ def fit_serfling_and_dlnm(
     excess_cold = X_clean[:, groups["cold"]] @ coef[groups["cold"]]
     excess_phen = X_clean[:, groups["phenomena"]] @ coef[groups["phenomena"]]
     excess_flu = X_clean[:, groups["flu"]] @ coef[groups["flu"]]
-    pred_excess = excess_cold + excess_phen + excess_flu
-    pred_deaths = baseline + pred_excess
-    artic, score_epi, h_meteo = compute_artic_score(pred_excess, sigma_r, w["tmin_c"], p25_cold, w["phenom_code"])
+    pred_excess_dlnm = excess_cold + excess_phen + excess_flu
+    pred_base_dlnm = np.maximum(0.1, baseline + dow_adj + pred_excess_dlnm)
+
+    ar_offset = _compute_causal_ar_offset(deaths, pred_base_dlnm, cons_obs & not_covid, ar_alpha=ar_alpha, ar_decay=ar_decay)
+    pred_deaths = np.maximum(0.1, pred_base_dlnm + ar_offset)
+    pred_excess = pred_deaths - baseline
+
+    cal_mask = tr_eff & not_covid & is_winter_m
+    artic, raw_stress, knots = compute_artic_score(
+        pred_excess, baseline, sigma_r, w["tmin_c"], p25_cold, p08_cold, w["phenom_code"], cal_mask=cal_mask
+    )
+
+    pred_lo = np.maximum(0.0, pred_deaths - 1.645 * sigma_r)
+    pred_hi = pred_deaths + 1.645 * sigma_r
 
     return {
         "beta_h": beta_h.tolist(),
@@ -403,21 +538,22 @@ def fit_serfling_and_dlnm(
         "p25_cold": round(p25_cold, 2),
         "p08_cold": round(p08_cold, 2),
         "sigma_r": round(sigma_r, 3),
+        "artic_knots": list(knots),
         "baseline": baseline,
         "pred_deaths": pred_deaths,
+        "pred_lo": pred_lo,
+        "pred_hi": pred_hi,
         "pred_excess": pred_excess,
         "excess_cold": excess_cold,
         "excess_phen": excess_phen,
         "excess_flu": excess_flu,
         "artic": artic,
-        "score_epi": score_epi,
-        "h_meteo": h_meteo,
+        "raw_stress": raw_stress,
         "groups": groups,
     }
 
 
 def _resolve_win_start_idx(dates: List[str], today_idx: int) -> int:
-    """Start operational window strictly on December 1 of the current winter (zero pre-Dec-1 dates)."""
     today_str = dates[today_idx]
     ty = int(today_str[:4])
     tm = int(today_str[5:7])
@@ -436,12 +572,15 @@ def _resolve_win_start_idx(dates: List[str], today_idx: int) -> int:
 
 def compute_national_models(
     conn=None,
-    ridge_lambda: float = 8.0,
-    hybrid_weights: Optional[Dict[str, float]] = None,
+    ridge_lambda: float = 12.0,
+    recency_half_life_yr: Optional[float] = 4.5,
+    include_dow: bool = True,
+    ar_alpha: float = 0.0,
+    per_uls_params: Optional[Dict[str, Dict[str, Any]]] = None,
     hybrid_residuals: Optional[Dict[str, np.ndarray]] = None,
     use_ipma_bias: bool = True,
 ) -> Dict[str, Any]:
-    """Train and evaluate all 41 ULS, 20 Districts, and 308 Municipalities with ARTIC (0 - 100)."""
+    """Train and evaluate all 41 ULS, 20 Districts, and 308 Municipalities with calibrated ARTIC (0 - 100)."""
     own_conn = conn is None
     if own_conn:
         conn = get_connection()
@@ -470,11 +609,19 @@ def compute_national_models(
             else pd.DataFrame(index=dates)
         )
 
+        provisional_mask, cons_cutoff = detect_provisional_sico_mask(dates, uls_piv)
         obs_weather_idx = np.where(is_fc == 0)[0]
         today_idx = int(obs_weather_idx[-1]) if len(obs_weather_idx) else n_dates - 1
         today_str = dates[today_idx]
         win_start = _resolve_win_start_idx(dates, today_idx)
         win_dates = dates[win_start:]
+
+        dt = pd.to_datetime(dates)
+        months = dt.month.to_numpy()
+        is_winter_m = (months == 12) | (months <= 3)
+        not_covid = np.ones(n_dates, dtype=bool)
+        for c_start, c_end in COVID_EXCLUDE_WINDOWS:
+            not_covid &= ~((dt >= pd.Timestamp(c_start)) & (dt <= pd.Timestamp(c_end)))
 
         # 1. Fit all 41 ULS/SRS (strictly sorted alphabetically)
         uls_results: Dict[str, Any] = {}
@@ -487,47 +634,75 @@ def compute_national_models(
             w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=bias_c)
 
             deaths_arr = uls_piv[uid].to_numpy(dtype=float) if uid in uls_piv.columns else np.full(n_dates, np.nan)
-            fit = fit_serfling_and_dlnm(dates, deaths_arr, w, flu_arr, ridge_lambda=ridge_lambda)
+            up = (per_uls_params or {}).get(uid, {})
+            u_lam = float(up.get("ridge_lambda", ridge_lambda))
+            u_ar = float(up.get("ar_alpha", ar_alpha))
+            u_hl = up.get("recency_half_life_yr", recency_half_life_yr)
+            u_dow = bool(up.get("include_dow", include_dow))
+            w_hyb = float(up.get("lgbm_weight", 0.0))
 
-            w_hyb = (hybrid_weights or {}).get(uid, 0.0)
+            fit = fit_serfling_and_dlnm(
+                dates,
+                deaths_arr,
+                w,
+                flu_arr,
+                provisional_mask=provisional_mask,
+                ridge_lambda=u_lam,
+                recency_half_life_yr=u_hl,
+                include_dow=u_dow,
+                ar_alpha=u_ar,
+            )
+
             if w_hyb > 0.0 and hybrid_residuals and uid in hybrid_residuals:
                 hyb_adj = w_hyb * hybrid_residuals[uid]
                 pred_deaths = np.maximum(0.1, fit["pred_deaths"] + hyb_adj)
                 pred_excess = pred_deaths - fit["baseline"]
-                artic, score_epi, h_meteo = compute_artic_score(
-                    pred_excess, fit["sigma_r"], w["tmin_c"], fit["p25_cold"], w["phenom_code"]
+                cal_m = (~np.isnan(deaths_arr)) & (~provisional_mask) & not_covid & is_winter_m
+                artic, raw_stress, knots = compute_artic_score(
+                    pred_excess, fit["baseline"], fit["sigma_r"], w["tmin_c"], fit["p25_cold"], fit["p08_cold"], w["phenom_code"], cal_mask=cal_m
                 )
-                champion_model = "Adaptive-Hybrid (DLNM+LGBM)"
+                pred_lo = np.maximum(0.0, pred_deaths - 1.645 * fit["sigma_r"])
+                pred_hi = pred_deaths + 1.645 * fit["sigma_r"]
+                champion_model = up.get("champion_family", "Hybrid-Stack (DLNM+AR+LGBM)")
             else:
                 pred_deaths = fit["pred_deaths"]
                 pred_excess = fit["pred_excess"]
+                pred_lo = fit["pred_lo"]
+                pred_hi = fit["pred_hi"]
                 artic = fit["artic"]
-                score_epi = fit["score_epi"]
-                h_meteo = fit["h_meteo"]
-                champion_model = "Mechanistic-DLNM"
+                raw_stress = fit["raw_stress"]
+                knots = tuple(fit["artic_knots"])
+                champion_model = up.get(
+                    "champion_family",
+                    "DLNM-StateCalibrated" if u_ar > 0 else "DLNM-AdaptiveRidge",
+                )
 
             uls_results[uid] = {
                 "meta": u,
                 "bias_c": bias_c,
                 "champion_model": champion_model,
+                "tuned_lambda": u_lam,
+                "tuned_ar_alpha": u_ar,
+                "tuned_lgbm_weight": w_hyb,
                 "p25_cold": fit["p25_cold"],
                 "p08_cold": fit["p08_cold"],
                 "sigma_r": fit["sigma_r"],
+                "artic_knots": list(knots),
                 "deaths_obs": deaths_arr,
                 "baseline": fit["baseline"],
                 "pred_deaths": pred_deaths,
+                "pred_lo": pred_lo,
+                "pred_hi": pred_hi,
                 "pred_excess": pred_excess,
                 "excess_cold": fit["excess_cold"],
                 "excess_phen": fit["excess_phen"],
                 "excess_flu": fit["excess_flu"],
                 "artic": artic,
-                "score_epi": score_epi,
-                "h_meteo": h_meteo,
+                "raw_stress": raw_stress,
                 "weather": w,
                 "flu": flu_arr,
             }
 
-        # National mean ARTIC curve across all 41 ULS for multi-winter comparison
         national_artic_mean = np.round(
             np.mean(np.vstack([r["artic"] for r in uls_results.values()]), axis=0), 1
         )
@@ -541,29 +716,44 @@ def compute_national_models(
             flu_arr = flu_by_reg.get(flu_key, flu_by_reg["Nacional"])
             w = downscale_point_weather(d["lat"], d["lon"], d["elev_m"], weather_pivots, bias_c=0.0)
             deaths_arr = dist_piv[did].to_numpy(dtype=float) if did in dist_piv.columns else np.full(n_dates, np.nan)
-            fit = fit_serfling_and_dlnm(dates, deaths_arr, w, flu_arr, ridge_lambda=ridge_lambda)
+            fit = fit_serfling_and_dlnm(
+                dates,
+                deaths_arr,
+                w,
+                flu_arr,
+                provisional_mask=provisional_mask,
+                ridge_lambda=ridge_lambda,
+                recency_half_life_yr=recency_half_life_yr,
+                include_dow=include_dow,
+                ar_alpha=0.25,
+            )
             dist_results[did] = {
                 "meta": d,
                 "bias_c": 0.0,
-                "champion_model": "Mechanistic-DLNM",
+                "champion_model": "DLNM-StateCalibrated",
+                "tuned_lambda": ridge_lambda,
+                "tuned_ar_alpha": 0.25,
+                "tuned_lgbm_weight": 0.0,
                 "p25_cold": fit["p25_cold"],
                 "p08_cold": fit["p08_cold"],
                 "sigma_r": fit["sigma_r"],
+                "artic_knots": fit["artic_knots"],
                 "deaths_obs": deaths_arr,
                 "baseline": fit["baseline"],
                 "pred_deaths": fit["pred_deaths"],
+                "pred_lo": fit["pred_lo"],
+                "pred_hi": fit["pred_hi"],
                 "pred_excess": fit["pred_excess"],
                 "excess_cold": fit["excess_cold"],
                 "excess_phen": fit["excess_phen"],
                 "excess_flu": fit["excess_flu"],
                 "artic": fit["artic"],
-                "score_epi": fit["score_epi"],
-                "h_meteo": fit["h_meteo"],
+                "raw_stress": fit["raw_stress"],
                 "weather": w,
                 "flu": flu_arr,
             }
 
-        # 3. Downscale ARTIC (0 - 100) onto all 308 Municipalities (window: win_start .. end)
+        # 3. Downscale calibrated ARTIC (0 - 100) onto all 308 Municipalities
         mun_snapshots: Dict[str, Any] = {}
         name_counts: Dict[str, int] = {}
         for m in meta["municipalities_308"]:
@@ -577,15 +767,14 @@ def compute_national_models(
                 continue
             w_m = downscale_point_weather(m["lat"], m["lon"], m["elev_m"], weather_pivots, bias_c=u_res["bias_c"])
             aging_factor = float(
-                np.clip((m.get("elderly_pct", 23.0) / max(u_res["meta"]["elderly_pct"], 15.0)), 0.85, 1.25)
+                np.clip((m.get("elderly_pct", 23.0) / max(u_res["meta"]["elderly_pct"], 15.0)), 0.88, 1.22)
             )
             tmin_w = w_m["tmin_c"][win_start:]
             phen_w = w_m["phenom_code"][win_start:]
-            cold_anom_m = np.minimum(10.5, 1.4 * np.maximum(0.0, u_res["p25_cold"] - tmin_w))
-            phen_bonus_m = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phen_w)
-            h_meteo_m = cold_anom_m + phen_bonus_m
+            # Local microclimate delta relative to parent ULS
+            elev_cold_delta = np.clip((u_res["weather"]["tmin_c"][win_start:] - tmin_w) * 1.8, -5.0, 12.0)
             artic_m = np.clip(
-                np.round(0.82 * u_res["score_epi"][win_start:] * aging_factor + h_meteo_m, 1),
+                np.round(u_res["artic"][win_start:] * aging_factor + elev_cold_delta, 1),
                 0.0,
                 100.0,
             )
@@ -604,6 +793,8 @@ def compute_national_models(
             "generated_at": utc_now_iso(),
             "today_date": today_str,
             "today_idx": today_idx,
+            "provisional_cutoff_date": cons_cutoff,
+            "provisional_mask": provisional_mask.tolist(),
             "dates": dates,
             "is_forecast": is_fc.tolist(),
             "win_start": win_start,
@@ -619,17 +810,29 @@ def compute_national_models(
 
 
 def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) -> Path:
-    """Serialize compact national model state to JSON for instant FastAPI startup & serving."""
     path.parent.mkdir(parents=True, exist_ok=True)
     dates = state["dates"]
     today_idx = state["today_idx"]
     win_start = state["win_start"]
+    prov_mask = state.get("provisional_mask", [False] * len(dates))
     n_dates = len(dates)
 
     def _pack_region_dict(reg_dict: Dict[str, Any]) -> Dict[str, Any]:
         packed = {}
         for rid, r in reg_dict.items():
-            obs = [None if (v is None or math.isnan(v)) else round(float(v), 1) for v in r["deaths_obs"]]
+            obs_cons = []
+            obs_prov = []
+            for i, v in enumerate(r["deaths_obs"]):
+                if v is None or math.isnan(v):
+                    obs_cons.append(None)
+                    obs_prov.append(None)
+                elif prov_mask[i]:
+                    obs_cons.append(None)
+                    obs_prov.append(round(float(v), 1))
+                else:
+                    obs_cons.append(round(float(v), 1))
+                    obs_prov.append(None)
+
             fc_artic = r["artic"][today_idx:]
             peak_artic_14d = float(np.max(fc_artic)) if len(fc_artic) else 0.0
             peak_idx = int(np.argmax(fc_artic)) if len(fc_artic) else 0
@@ -642,9 +845,13 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                 "meta": r["meta"],
                 "bias_c": r["bias_c"],
                 "champion_model": r["champion_model"],
+                "tuned_lambda": r.get("tuned_lambda", 12.0),
+                "tuned_ar_alpha": r.get("tuned_ar_alpha", 0.0),
+                "tuned_lgbm_weight": r.get("tuned_lgbm_weight", 0.0),
                 "p25_cold": r["p25_cold"],
                 "p08_cold": r["p08_cold"],
                 "sigma_r": r["sigma_r"],
+                "artic_knots": r.get("artic_knots", []),
                 "summary": {
                     "today_artic": round(today_artic, 1),
                     "today_level": artic_to_level(today_artic),
@@ -667,9 +874,12 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                 },
                 "window_series": {
                     "artic": np.round(r["artic"][win_start:], 1).tolist(),
-                    "deaths_obs": obs[win_start:],
+                    "deaths_obs": obs_cons[win_start:],
+                    "deaths_provisional": obs_prov[win_start:],
                     "baseline": np.round(r["baseline"][win_start:], 2).tolist(),
                     "pred_deaths": np.round(r["pred_deaths"][win_start:], 2).tolist(),
+                    "pred_lo": np.round(r["pred_lo"][win_start:], 2).tolist(),
+                    "pred_hi": np.round(r["pred_hi"][win_start:], 2).tolist(),
                     "excess_cold": np.round(r["excess_cold"][win_start:], 2).tolist(),
                     "excess_phen": np.round(r["excess_phen"][win_start:], 2).tolist(),
                     "excess_flu": np.round(r["excess_flu"][win_start:], 2).tolist(),
@@ -683,7 +893,7 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                 },
                 "full_history": {
                     "artic": np.round(r["artic"], 1).tolist(),
-                    "deaths_obs": obs,
+                    "deaths_obs": obs_cons,
                     "baseline": np.round(r["baseline"], 1).tolist(),
                     "pred_deaths": np.round(r["pred_deaths"], 1).tolist(),
                     "tmin_c": np.round(r["weather"]["tmin_c"], 1).tolist(),
@@ -696,6 +906,7 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
         "generated_at": state["generated_at"],
         "today_date": state["today_date"],
         "today_idx": state["today_idx"],
+        "provisional_cutoff_date": state.get("provisional_cutoff_date", ""),
         "dates": dates,
         "is_forecast": state["is_forecast"],
         "win_start": win_start,

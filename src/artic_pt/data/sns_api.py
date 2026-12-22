@@ -17,16 +17,16 @@ SNS_BASE = "https://transparencia.sns.gov.pt/api/explore/v2.1/catalog/datasets"
 
 def _normalize_sns_region(raw: str) -> str:
     low = str(raw).strip().lower()
+    if "alentejo" in low:
+        return "Alentejo"
+    if "algarve" in low:
+        return "Algarve"
     if "norte" in low:
         return "Norte"
     if "centro" in low:
         return "Centro"
     if "lisboa" in low or "lvt" in low or "tejo" in low:
         return "LVT"
-    if "alentejo" in low:
-        return "Alentejo"
-    if "algarve" in low:
-        return "Algarve"
     return "Nacional"
 
 

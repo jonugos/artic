@@ -25,7 +25,7 @@ from artic_pt.data.evm_sico import sync_evm_sico
 from artic_pt.data.ipma_live import sync_ipma_live
 from artic_pt.data.sns_api import sync_sns_national
 from artic_pt.data.weather_nwp import sync_national_weather
-from artic_pt.learning.self_improver import run_champion_challenger_cycle
+from artic_pt.learning.self_improver import AUDIT_REPORT_PATH, run_champion_challenger_cycle
 from artic_pt.models.national_dlnm import MODEL_STATE_PATH, level_to_label
 
 _STATE_CACHE: Optional[Dict[str, Any]] = None
@@ -62,9 +62,12 @@ def _run_full_sync_blocking() -> Dict[str, Any]:
         r_cc = run_champion_challenger_cycle(
             conn=conn,
             cycle_label="cycle_live_auto_refresh",
-            ridge_lambda=6.0,
+            ridge_lambda=12.0,
+            tune_lambda_cv=True,
+            recency_half_life_yr=4.5,
+            include_dow=True,
+            tune_ar_cv=True,
             enable_hybrid_lgbm=True,
-            lgbm_blend_weight=0.40,
             use_ipma_bias=True,
         )
         return {"ipma": r_ipma, "sico": r_sico, "weather": r_w, "sns": r_sns, "champion": r_cc}
@@ -305,6 +308,7 @@ def get_national_overview():
             {
                 "generated_at": state["generated_at"],
                 "today_date": state["today_date"],
+                "provisional_cutoff_date": state.get("provisional_cutoff_date", ""),
                 "today_win_idx": today_win_idx,
                 "win_dates": state["win_dates"],
                 "seasons": state["seasons"],
@@ -467,6 +471,10 @@ def _assemble_region_dossier(state: Dict[str, Any], lvl: str, region_id: str, re
         "win_dates": state["win_dates"],
         "meta": meta,
         "champion_model": reg["champion_model"],
+        "tuned_lambda": reg.get("tuned_lambda", 12.0),
+        "tuned_ar_alpha": reg.get("tuned_ar_alpha", 0.0),
+        "tuned_lgbm_weight": reg.get("tuned_lgbm_weight", 0.0),
+        "provisional_cutoff_date": state.get("provisional_cutoff_date", ""),
         "bias_c": reg["bias_c"],
         "p25_cold": reg["p25_cold"],
         "p08_cold": reg["p08_cold"],
@@ -515,6 +523,26 @@ def get_region_history(level: str, region_id: str, season: Optional[str] = Query
                 "baseline": [fh["baseline"][i] for i in sel_idx],
                 "pred_deaths": [fh["pred_deaths"][i] for i in sel_idx],
                 "tmin_c": [fh["tmin_c"][i] for i in sel_idx],
+            }
+        )
+    )
+
+
+@app.get("/api/audit/report")
+def get_audit_report():
+    conn = get_connection()
+    try:
+        db_sum = get_db_summary(conn)
+        champ = get_meta(conn, "latest_champion_summary", {})
+    finally:
+        conn.close()
+    report = json.loads(AUDIT_REPORT_PATH.read_text(encoding="utf-8")) if AUDIT_REPORT_PATH.exists() else {}
+    return JSONResponse(
+        _sanitize_json(
+            {
+                "champion_summary": champ,
+                "db_summary": db_sum,
+                "audit_report": report,
             }
         )
     )

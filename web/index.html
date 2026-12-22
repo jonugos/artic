@@ -291,6 +291,9 @@
       geoCache: {},
       charts: {},
       orderedUlsIds: [],
+      staticMode: false,
+      staticDossiers: null,
+      staticHistories: null,
     };
 
     // Macro-regions strictly sorted alphabetically A-Z
@@ -366,7 +369,8 @@
 
     async function loadTopoGeoJSON(url) {
       if (STATE.geoCache[url]) return STATE.geoCache[url];
-      const resp = await fetch(url);
+      const relUrl = STATE.staticMode ? `.${url}` : url;
+      const resp = await fetch(relUrl);
       const topo = await resp.json();
       const objKey = Object.keys(topo.objects)[0];
       const fc = topojson.feature(topo, topo.objects[objKey]);
@@ -672,9 +676,19 @@
 
     async function openRegionDossier(level, regionId) {
       try {
-        const resp = await fetch(`/api/region/${encodeURIComponent(level)}/${encodeURIComponent(regionId)}`);
-        if (!resp.ok) return;
-        const dossier = await resp.json();
+        let dossier = null;
+        if (STATE.staticMode && STATE.staticDossiers) {
+          const effLvl = level === "municipality" ? "uls" : level;
+          const effId = level === "municipality" && STATE.overview.municipalities[regionId]
+            ? STATE.overview.municipalities[regionId].uls
+            : regionId;
+          dossier = STATE.staticDossiers[`${effLvl}::${effId}`];
+        } else {
+          const resp = await fetch(`/api/region/${encodeURIComponent(level)}/${encodeURIComponent(regionId)}`);
+          if (!resp.ok) return;
+          dossier = await resp.json();
+        }
+        if (!dossier) return;
         STATE.selectedRegion = { level: dossier.level, id: dossier.region_id, dossier };
         STATE.dossierTab = "forecast";
         if (dossier.level === "uls") {
@@ -789,11 +803,15 @@
       const labels = d.win_dates.map((dt) => dt.slice(5));
       body.innerHTML = `
         <div class="section-card" style="margin-bottom:10px;">
-          <div class="section-title">Evolucao ARTIC (1 Dezembro + Previsao 14d)</div>
+          <div class="section-title">Evolucao do Indice ARTIC (1 Dezembro + Previsao 14d)</div>
           <div class="chart-box"><canvas id="chartArtic"></canvas></div>
         </div>
         <div class="section-card" style="margin-bottom:10px;">
-          <div class="section-title">Obitos SICO vs Baseline Serfling vs Previsao DLNM</div>
+          <div class="section-title">Temperatura Minima &amp; Sensacao Termica vs Limiares P25 / P08</div>
+          <div class="chart-box"><canvas id="chartTemp"></canvas></div>
+        </div>
+        <div class="section-card" style="margin-bottom:10px;">
+          <div class="section-title">Obitos SICO (Consolidado vs Provisorio) + Previsao &amp; IC 95%</div>
           <div class="chart-box"><canvas id="chartDeaths"></canvas></div>
         </div>
         <div class="section-card">
@@ -826,17 +844,44 @@
         options: { ...commonOpts, scales: { ...commonOpts.scales, y: { ...commonOpts.scales.y, min: 0, max: 100 } } },
       });
 
+      STATE.charts.temp = new Chart(document.getElementById("chartTemp"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "Tmin (C)", data: ws.tmin_c, borderColor: "#60a5fa", tension: 0.2, pointRadius: 1.5, borderWidth: 1.8 },
+            { label: "Sensacao Termica (C)", data: ws.tapp_min_c, borderColor: "#a855f7", tension: 0.2, pointRadius: 1.0, borderWidth: 1.4 },
+            { label: `P25 Local (${d.p25_cold} C)`, data: labels.map(() => d.p25_cold), borderColor: "#eab308", borderDash: [4, 3], pointRadius: 0, borderWidth: 1.1 },
+            { label: `P08 Frio Severo (${d.p08_cold} C)`, data: labels.map(() => d.p08_cold), borderColor: "#ef4444", borderDash: [4, 3], pointRadius: 0, borderWidth: 1.1 },
+          ],
+        },
+        options: commonOpts,
+      });
+
       STATE.charts.deaths = new Chart(document.getElementById("chartDeaths"), {
         type: "line",
         data: {
           labels,
           datasets: [
-            { label: "SICO Observado", data: ws.deaths_obs, borderColor: "#f8fafc", backgroundColor: "#f8fafc", pointRadius: 2, borderWidth: 1.2, spanGaps: true },
+            { label: "IC 95% Sup", data: ws.pred_hi || [], borderColor: "rgba(245,158,11,0.22)", backgroundColor: "rgba(245,158,11,0.10)", pointRadius: 0, borderWidth: 0.8, fill: "+1" },
+            { label: "IC 95% Inf", data: ws.pred_lo || [], borderColor: "rgba(245,158,11,0.22)", pointRadius: 0, borderWidth: 0.8, fill: false },
+            { label: "SICO Consolidado", data: ws.deaths_obs, borderColor: "#f8fafc", backgroundColor: "#f8fafc", pointRadius: 2.2, borderWidth: 1.3, spanGaps: false },
+            { label: "SICO Provisorio", data: ws.deaths_provisional || [], borderColor: "#38bdf8", backgroundColor: "#0b1220", borderDash: [3, 3], pointRadius: 3.5, pointBorderWidth: 1.8, borderWidth: 1.2, spanGaps: false },
             { label: "Baseline Serfling", data: ws.baseline, borderColor: "#64748b", borderDash: [4, 3], pointRadius: 0, borderWidth: 1.4 },
-            { label: "Previsao Modelo", data: ws.pred_deaths, borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2 },
+            { label: "Previsao ARTIC", data: ws.pred_deaths, borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2 },
           ],
         },
-        options: commonOpts,
+        options: {
+          ...commonOpts,
+          plugins: {
+            legend: {
+              labels: {
+                color: "#cbd5e1", boxWidth: 10, font: { size: 10 },
+                filter: (item) => item.text !== "IC 95% Inf",
+              },
+            },
+          },
+        },
       });
 
       STATE.charts.attrib = new Chart(document.getElementById("chartAttrib"), {
@@ -928,14 +973,16 @@
         </div>
 
         <div class="section-card" style="margin-bottom:10px;">
-          <div class="section-title">Validacao Out-of-Sample desta Regiao (2023 - 2026)</div>
+          <div class="section-title">Validacao Out-of-Sample &amp; Auto-Calibracao (2023 - 2026)</div>
           <div style="font-size:12px; line-height:1.6;">
-            RMSE Serfling Baseline: <strong>${ev.rmse_baseline ?? "N/A"}</strong> |
-            RMSE DLNM: <strong>${ev.rmse_dlnm ?? "N/A"}</strong> |
-            RMSE Champion: <strong style="color:#86efac;">${ev.rmse_champion ?? "N/A"}</strong><br/>
-            Ganho vs Baseline: <strong style="color:#86efac;">${ev.skill_gain_pct != null ? "+" + ev.skill_gain_pct + "%" : "N/A"}</strong> |
-            Peso Hibrido LGBM: <strong>${ev.promoted_hybrid_weight ?? 0}</strong> |
-            Limiares Locais: P25=${d.p25_cold} C, P08=${d.p08_cold} C
+            Familia Campea: <strong>${d.champion_model}</strong><br/>
+            RMSE Baseline: <strong>${ev.rmse_baseline ?? "N/A"}</strong> |
+            RMSE Champion: <strong style="color:#86efac;">${ev.rmse_champion ?? "N/A"}</strong>
+            (<strong style="color:#86efac;">${ev.skill_gain_pct != null ? (ev.skill_gain_pct >= 0 ? "+" : "") + ev.skill_gain_pct + "%" : "N/A"}</strong>)<br/>
+            Lambda CV: <strong>${d.tuned_lambda ?? ev.chosen_lambda ?? "-"}</strong> |
+            AR Estado: <strong>${d.tuned_ar_alpha ?? ev.chosen_ar_alpha ?? 0}</strong> |
+            Peso LGBM: <strong>${d.tuned_lgbm_weight ?? ev.promoted_hybrid_weight ?? 0}</strong><br/>
+            SICO Consolidado ate: <strong>${d.provisional_cutoff_date || "-"}</strong> | Limiares: P25=${d.p25_cold} C, P08=${d.p08_cold} C
           </div>
         </div>
 
@@ -949,9 +996,15 @@
       `;
 
       async function loadSeasonChart(seasonStr) {
-        const resp = await fetch(`/api/history/${encodeURIComponent(d.level)}/${encodeURIComponent(d.region_id)}?season=${encodeURIComponent(seasonStr)}`);
-        if (!resp.ok) return;
-        const h = await resp.json();
+        let h = null;
+        if (STATE.staticMode && STATE.staticHistories) {
+          h = STATE.staticHistories[`${d.level}::${d.region_id}`];
+        } else {
+          const resp = await fetch(`/api/history/${encodeURIComponent(d.level)}/${encodeURIComponent(d.region_id)}?season=${encodeURIComponent(seasonStr)}`);
+          if (!resp.ok) return;
+          h = await resp.json();
+        }
+        if (!h) return;
         const canvas = document.getElementById("chartHistory");
         if (!canvas) return;
         if (STATE.charts.history) STATE.charts.history.destroy();
@@ -981,13 +1034,35 @@
     }
 
     async function bootstrap() {
-      const [ovResp] = await Promise.all([
-        fetch("/api/national/overview"),
+      let ov = null;
+      try {
+        const ovResp = await fetch("/api/national/overview");
+        if (ovResp.ok) {
+          ov = await ovResp.json();
+          STATE.staticMode = false;
+        }
+      } catch (_) {}
+
+      if (!ov) {
+        STATE.staticMode = true;
+        const [sOv, sDos, sHist] = await Promise.all([
+          fetch("./static_api/overview.json").then((r) => r.json()),
+          fetch("./static_api/dossiers.json").then((r) => r.json()),
+          fetch("./static_api/histories.json").then((r) => r.json()),
+        ]);
+        ov = sOv;
+        STATE.staticDossiers = sDos;
+        STATE.staticHistories = sHist;
+        const syncBtn = document.getElementById("btnSync");
+        if (syncBtn) { syncBtn.style.display = "none"; }
+      }
+
+      await Promise.all([
         loadTopoGeoJSON("/geo/pt_uls_41.topojson"),
         loadTopoGeoJSON("/geo/pt_districts_20.topojson"),
         loadTopoGeoJSON("/geo/pt_municipalities_308.topojson"),
       ]);
-      STATE.overview = await ovResp.json();
+      STATE.overview = ov;
       STATE.dayIdx = STATE.overview.today_win_idx;
       const slider = document.getElementById("timeSlider");
       slider.max = Math.max(0, STATE.overview.win_dates.length - 1);

@@ -11,10 +11,29 @@ from scipy.spatial import cKDTree
 
 from artic_pt.config import DATA_GEO_DIR, IPMA_AREA_TO_DISTRICT
 from artic_pt.data.db import set_meta, utc_now_iso
+from artic_pt.geo.builder import LISBOA_ULS_ANCHORS, PORTO_ULS_ANCHORS
 
 logger = logging.getLogger(__name__)
 
 IPMA_BASE = "https://api.ipma.pt/open-data"
+_SEVERITY_RANK = {"red": 3, "orange": 2, "yellow": 1, "green": 0}
+
+
+def _resolve_shared_city_uls(m_name: str, default_uls: str, lon: float, lat: float) -> str:
+    if m_name == "Lisboa":
+        anchors = LISBOA_ULS_ANCHORS
+    elif m_name == "Porto":
+        anchors = PORTO_ULS_ANCHORS
+    else:
+        return default_uls
+    best_u = default_uls
+    best_d2 = float("inf")
+    for u_nm, (alon, alat) in anchors.items():
+        d2 = (lon - alon) ** 2 + (lat - alat) ** 2
+        if d2 < best_d2:
+            best_d2 = d2
+            best_u = u_nm
+    return best_u
 
 
 def sync_ipma_live(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -66,6 +85,7 @@ def sync_ipma_live(conn: sqlite3.Connection) -> Dict[str, Any]:
 
         _, nn_idx = mun_tree.query([lon, lat], k=1)
         m_info = muns[int(nn_idx)]
+        station_uls = _resolve_shared_city_uls(m_info["name"], m_info["uls"], lon, lat)
         station_rows.append(
             (
                 int(sid),
@@ -73,7 +93,7 @@ def sync_ipma_live(conn: sqlite3.Connection) -> Dict[str, Any]:
                 round(lat, 5),
                 round(lon, 5),
                 m_info["name"],
-                m_info["uls"],
+                station_uls,
                 m_info["district"],
                 round(latest_temp, 1) if latest_temp is not None else round(temps[-1], 1),
                 round(min(temps), 1),
@@ -97,25 +117,38 @@ def sync_ipma_live(conn: sqlite3.Connection) -> Dict[str, Any]:
         station_rows,
     )
 
-    # 2. Official IPMA Meteorological Warnings across all districts/islands
+    # 2. Official IPMA Meteorological Warnings across all districts/islands (filter expired & dedup by max severity)
     warns = requests.get(f"{IPMA_BASE}/forecast/warnings/warnings_www.json", timeout=20).json()
-    warn_rows = []
+    now_iso_min = utc_now_iso()[:16]
+    dedup_warns: Dict[tuple, Dict[str, Any]] = {}
     for w in warns:
         ac = str(w.get("idAreaAviso", ""))
         dist = IPMA_AREA_TO_DISTRICT.get(ac, ac)
         lvl = str(w.get("awarenessLevelID", "green")).lower()
-        atype = str(w.get("awarenessTypeName", ""))
-        warn_rows.append(
-            (
-                ac,
-                dist,
-                atype,
-                lvl,
-                str(w.get("startTime", "")),
-                str(w.get("endTime", "")),
-                str(w.get("text", "")),
+        atype = str(w.get("awarenessTypeName", "")).strip()
+        st_t = str(w.get("startTime", ""))
+        en_t = str(w.get("endTime", ""))
+        if en_t and en_t[:16] < now_iso_min:
+            continue
+        key = (dist, atype)
+        rank = _SEVERITY_RANK.get(lvl, 0)
+        if key not in dedup_warns or rank > dedup_warns[key]["rank"]:
+            dedup_warns[key] = {
+                "rank": rank,
+                "row": (ac, dist, atype, lvl, st_t, en_t, str(w.get("text", ""))),
+            }
+        elif rank == dedup_warns[key]["rank"]:
+            prev = dedup_warns[key]["row"]
+            dedup_warns[key]["row"] = (
+                prev[0],
+                prev[1],
+                prev[2],
+                prev[3],
+                min(prev[4], st_t) if prev[4] and st_t else (prev[4] or st_t),
+                max(prev[5], en_t) if prev[5] and en_t else (prev[5] or en_t),
+                prev[6] or str(w.get("text", "")),
             )
-        )
+    warn_rows = [v["row"] for v in dedup_warns.values()]
 
     conn.execute("DELETE FROM ipma_warnings_live")
     conn.executemany(
