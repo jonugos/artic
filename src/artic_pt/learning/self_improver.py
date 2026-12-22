@@ -8,6 +8,7 @@ from typing import Any, Dict, List, Optional
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from sklearn.metrics import roc_auc_score
 
 from artic_pt.config import DATA_CACHE_DIR, MACRO_TO_SNS_FLU_REGION, pt_sort_key
 from artic_pt.data.db import get_connection, set_meta, utc_now_iso
@@ -142,6 +143,75 @@ def verify_forecast_ledger(conn, cons_cutoff_date: str) -> Dict[str, Any]:
         "realized_baseline_rmse": round(rmse_base, 4),
         "realized_mae": round(mae_model, 4),
         "by_lead_days": by_lead,
+    }
+
+
+def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str, Any]]) -> Dict[str, Any]:
+    """Pure pre-intervention historical backtest: train strictly on 2016-11..2023-10,
+    evaluate backward out-of-sample on winters 2014-2015 & 2015-2016 (zero overlap, zero alert confounding).
+    """
+    meta = load_national_metadata()
+    weather_pivots = load_synoptic_weather_pivots(conn)
+    dates = weather_pivots["dates"]
+    dt = pd.to_datetime(dates)
+    months = dt.month.to_numpy()
+    is_winter = (months == 12) | (months <= 3)
+
+    flu_by_reg = load_regional_flu_series(conn, dates)
+    sico_uls_df = pd.read_sql_query("SELECT uls, date, deaths FROM sico_uls_daily", conn)
+    uls_piv = sico_uls_df.pivot(index="date", columns="uls", values="deaths").reindex(dates)
+
+    tr_period = (dt >= pd.Timestamp("2016-11-01")) & (dt < pd.Timestamp("2023-11-01"))
+    te_period = (dt >= pd.Timestamp("2014-12-01")) & (dt <= pd.Timestamp("2016-03-31")) & is_winter
+
+    r_bases, r_arts, aucs = [], [], []
+    for u in sorted(meta["uls_41"], key=lambda x: pt_sort_key(x["name"])):
+        uid = u["id"]
+        if uid not in uls_piv.columns:
+            continue
+        deaths_arr = uls_piv[uid].to_numpy(dtype=float)
+        valid = ~np.isnan(deaths_arr)
+        tr_m = tr_period & valid
+        te_m = te_period & valid
+        if int(tr_m.sum()) < 200 or int(te_m.sum()) < 60:
+            continue
+        macro = u["macro_region"]
+        flu_arr = flu_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), flu_by_reg["Nacional"])
+        w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=0.0)
+        up = per_uls_params.get(uid, {})
+        fit = fit_serfling_and_dlnm(
+            dates,
+            deaths_arr,
+            w,
+            flu_arr,
+            train_mask=tr_m,
+            ridge_lambda=float(up.get("ridge_lambda", 12.0)),
+            recency_half_life_yr=None,
+            include_dow=True,
+            ar_alpha=float(up.get("ar_alpha", 0.25)),
+            elderly_pct=float(u.get("elderly_pct", 23.0)),
+        )
+        y_te = deaths_arr[te_m]
+        r_bases.append(_rmse(y_te, fit["baseline"][te_m]))
+        r_arts.append(_rmse(y_te, fit["pred_deaths"][te_m]))
+        # 3-day trailing excess >= 15% discrimination
+        exc_obs = pd.Series(deaths_arr - fit["baseline"]).rolling(3, min_periods=1).mean().to_numpy()
+        y_bin = ((100.0 * exc_obs[te_m] / np.maximum(fit["baseline"][te_m], 0.8)) >= 15.0).astype(int)
+        if 3 <= int(y_bin.sum()) <= len(y_bin) - 3:
+            aucs.append(float(roc_auc_score(y_bin, fit["artic"][te_m])))
+
+    if not r_arts:
+        return {"n_regions": 0}
+    mb = float(np.mean(r_bases))
+    ma = float(np.mean(r_arts))
+    return {
+        "holdout_period": "2014-12-01 to 2016-03-31 (Pre-Alert Untreated Winters)",
+        "train_period": "2016-11-01 to 2023-10-31",
+        "n_regions": len(r_arts),
+        "mean_rmse_baseline_pre16": round(mb, 4),
+        "mean_rmse_artic_pre16": round(ma, 4),
+        "skill_gain_pre16_pct": round(100.0 * (mb - ma) / max(mb, 1e-6), 2),
+        "mean_roc_auc_15pct_pre16": round(float(np.mean(aucs)), 3) if aucs else None,
     }
 
 
@@ -480,8 +550,10 @@ def run_champion_challenger_cycle(
         set_meta(conn, "latest_champion_summary", summary_obj)
 
         # Write full audit report JSON for /api/audit/report and CI
+        pre16 = evaluate_pre2016_untreated_backtest(conn, per_uls_params) if enable_hybrid_lgbm else {}
         audit_payload = {
             "summary": summary_obj,
+            "pre2016_untreated_holdout": pre16,
             "per_uls": per_uls_report,
         }
         AUDIT_REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)

@@ -122,25 +122,38 @@ def compute_artic_score(
     p25_cold: float,
     p08_cold: float,
     phenom_code: np.ndarray,
+    elderly_pct: float = 23.0,
     cal_mask: Optional[np.ndarray] = None,
     knots: Optional[Tuple[float, float, float, float]] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float, float, float]]:
     """Compute empirically calibrated composite ARTIC (0 - 100) risk index.
 
-    Anchors regional winter (Dec - Mar) training quantiles (with physical excess floors)
-    so P50 ~ 22 (Baixo), P82 ~ 35 (Moderado), P95 ~ 60 (Elevado), P99 ~ 80 (Critico).
-    Returns (artic, raw_stress, (q50, q82, q95, q99)).
+    Combines strictly causal 3-day trailing expected mortality burden (85% weight,
+    elderly-vulnerability adjusted) with distributed-lag thermal & phenomenon memory
+    (15% weight, lags 0 - 14d so post-cold-spell warm-up days do not prematurely drop).
+    Anchors regional winter (Dec - Mar) training quantiles with physical excess floors.
     """
     exc_3d = pd.Series(np.maximum(0.0, pred_excess)).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
-    rel_exc = 100.0 * exc_3d / np.maximum(baseline, 0.8)
+    elderly_vuln = float(np.clip(elderly_pct / 23.0, 0.90, 1.18))
+    rel_exc = (100.0 * exc_3d / np.maximum(baseline, 0.8)) * elderly_vuln
     z_spell = exc_3d / max(0.38 * float(sigma_r), 0.35)
-    phen_bonus = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phenom_code)
-    meteo_raw = (
-        0.45 * np.maximum(0.0, p25_cold - tmin_c)
-        + 0.65 * np.maximum(0.0, p08_cold - tmin_c)
-        + 0.45 * phen_bonus
+
+    cold_anom = 0.45 * np.maximum(0.0, p25_cold - tmin_c) + 0.65 * np.maximum(0.0, p08_cold - tmin_c)
+    cold_lagged = (
+        0.30 * _build_lag_block(cold_anom, 0, 2)
+        + 0.45 * _build_lag_block(cold_anom, 3, 7)
+        + 0.25 * _build_lag_block(cold_anom, 8, 14)
     )
-    raw_stress = np.nan_to_num(0.62 * z_spell + 0.08 * rel_exc + 0.30 * meteo_raw, nan=0.0, posinf=0.0, neginf=0.0)
+    phen_raw = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phenom_code)
+    phen_lagged = 0.50 * phen_raw + 0.50 * _build_lag_block(phen_raw, 1, 5)
+    meteo_mem = cold_lagged + 0.45 * phen_lagged
+
+    raw_stress = np.nan_to_num(
+        0.68 * z_spell + 0.17 * (rel_exc / 10.0) + 0.15 * meteo_mem,
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
 
     if knots is None:
         ref = raw_stress[cal_mask] if (cal_mask is not None and int(cal_mask.sum()) >= 60) else raw_stress
@@ -148,10 +161,10 @@ def compute_artic_score(
         p82 = float(np.percentile(ref, 82))
         p95 = float(np.percentile(ref, 95))
         p99 = float(np.percentile(ref, 99))
-        q50 = max(p50, 0.45)
-        q82 = max(p82, q50 + 0.50, 1.10)
-        q95 = max(p95, q82 + 0.65, 1.90)
-        q99 = max(p99, q95 + 0.75, 2.75)
+        q50 = max(p50, 0.35)
+        q82 = max(p82, q50 + 0.45, 0.95)
+        q95 = max(p95, q82 + 0.55, 1.65)
+        q99 = max(p99, q95 + 0.65, 2.40)
         knots = (round(q50, 3), round(q82, 3), round(q95, 3), round(q99, 3))
     else:
         q50, q82, q95, q99 = knots
@@ -343,16 +356,24 @@ def build_dlnm_design_matrix(
     flu: np.ndarray,
     p25_cold: float,
     p08_cold: float,
+    p25_tmax: Optional[float] = None,
 ) -> Tuple[np.ndarray, Dict[str, List[int]]]:
     tmin = w["tmin_c"]
+    tmax = w["tmax_c"]
     tapp = w["tapp_min_c"]
     precip = w["precip_mm"]
 
     cold_mild = np.maximum(0.0, p25_cold - tmin)
     cold_severe = np.maximum(0.0, p08_cold - tmin)
+    p25_tmax_eff = p25_tmax if p25_tmax is not None else (p25_cold + 7.5)
+    day_cold = np.maximum(0.0, p25_tmax_eff - tmax)
+
+    tmin_prior7 = _build_lag_block(tmin, 2, 8)
+    cold_shock = np.maximum(0.0, (tmin_prior7 - tmin) - 2.5) * (tmin < (p25_cold + 2.0))
     wc_excess = np.maximum(0.0, (tmin - tapp) - 1.5) * (tmin < (p25_cold + 2.5))
     wet_cold = (precip >= 3.0).astype(float) * np.maximum(0.0, (p25_cold + 2.0) - tmin)
     flu_norm = np.maximum(0.0, flu) / 25.0
+    cold_flu_synergy = (_build_lag_block(cold_mild, 0, 7) * _build_lag_block(flu_norm, 0, 7)) / 3.0
 
     lag_windows = [(0, 2), (3, 7), (8, 14), (15, 21)]
     cols = []
@@ -364,15 +385,23 @@ def build_dlnm_design_matrix(
     for ls, le in lag_windows:
         groups["cold"].append(len(cols))
         cols.append(_build_lag_block(cold_severe, ls, le))
+    for ls, le in [(0, 3), (4, 10)]:
+        groups["cold"].append(len(cols))
+        cols.append(_build_lag_block(day_cold, ls, le))
     for ls, le in [(0, 2), (3, 7), (8, 14)]:
         groups["phenomena"].append(len(cols))
         cols.append(_build_lag_block(wc_excess, ls, le))
     for ls, le in [(0, 3), (4, 10)]:
         groups["phenomena"].append(len(cols))
         cols.append(_build_lag_block(wet_cold, ls, le))
+    for ls, le in [(0, 2), (3, 6)]:
+        groups["phenomena"].append(len(cols))
+        cols.append(_build_lag_block(cold_shock, ls, le))
     for ls, le in [(0, 6), (7, 14)]:
         groups["flu"].append(len(cols))
         cols.append(_build_lag_block(flu_norm, ls, le))
+    groups["flu"].append(len(cols))
+    cols.append(cold_flu_synergy)
 
     return np.column_stack(cols), groups
 
@@ -427,6 +456,7 @@ def fit_serfling_and_dlnm(
     include_dow: bool = True,
     ar_alpha: float = 0.0,
     ar_decay: float = 0.82,
+    elderly_pct: float = 23.0,
 ) -> Dict[str, Any]:
     """Fit recency-weighted Serfling baseline + Two-Kink DLNM + optional causal AR + calibrated ARTIC."""
     dt = pd.to_datetime(dates)
@@ -492,10 +522,11 @@ def fit_serfling_and_dlnm(
     hist_mask = tr_eff if int(tr_eff.sum()) > 120 else np.ones(n, dtype=bool)
     p25_cold = float(np.percentile(w["tmin_c"][hist_mask], 25))
     p08_cold = float(np.percentile(w["tmin_c"][hist_mask], 8))
+    p25_tmax = float(np.percentile(w["tmax_c"][hist_mask], 25))
     if p08_cold >= p25_cold - 0.5:
         p08_cold = p25_cold - 1.5
 
-    X, groups = build_dlnm_design_matrix(w, flu, p25_cold, p08_cold)
+    X, groups = build_dlnm_design_matrix(w, flu, p25_cold, p08_cold, p25_tmax=p25_tmax)
 
     fit_mask = tr_eff & not_covid & ((months >= 10) | (months <= 4))
     if int(fit_mask.sum()) < 60:
@@ -526,7 +557,15 @@ def fit_serfling_and_dlnm(
 
     cal_mask = tr_eff & not_covid & is_winter_m
     artic, raw_stress, knots = compute_artic_score(
-        pred_excess, baseline, sigma_r, w["tmin_c"], p25_cold, p08_cold, w["phenom_code"], cal_mask=cal_mask
+        pred_excess,
+        baseline,
+        sigma_r,
+        w["tmin_c"],
+        p25_cold,
+        p08_cold,
+        w["phenom_code"],
+        elderly_pct=elderly_pct,
+        cal_mask=cal_mask,
     )
 
     pred_lo = np.maximum(0.0, pred_deaths - 1.645 * sigma_r)
@@ -651,6 +690,7 @@ def compute_national_models(
                 recency_half_life_yr=u_hl,
                 include_dow=u_dow,
                 ar_alpha=u_ar,
+                elderly_pct=float(u.get("elderly_pct", 23.0)),
             )
 
             if w_hyb > 0.0 and hybrid_residuals and uid in hybrid_residuals:
@@ -659,7 +699,15 @@ def compute_national_models(
                 pred_excess = pred_deaths - fit["baseline"]
                 cal_m = (~np.isnan(deaths_arr)) & (~provisional_mask) & not_covid & is_winter_m
                 artic, raw_stress, knots = compute_artic_score(
-                    pred_excess, fit["baseline"], fit["sigma_r"], w["tmin_c"], fit["p25_cold"], fit["p08_cold"], w["phenom_code"], cal_mask=cal_m
+                    pred_excess,
+                    fit["baseline"],
+                    fit["sigma_r"],
+                    w["tmin_c"],
+                    fit["p25_cold"],
+                    fit["p08_cold"],
+                    w["phenom_code"],
+                    elderly_pct=float(u.get("elderly_pct", 23.0)),
+                    cal_mask=cal_m,
                 )
                 pred_lo = np.maximum(0.0, pred_deaths - 1.645 * fit["sigma_r"])
                 pred_hi = pred_deaths + 1.645 * fit["sigma_r"]
@@ -901,7 +949,7 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
             }
         return packed
 
-    seasons = sorted({s for s in (assign_winter_season(d) for d in dates) if s is not None and s >= "2017-2018"})
+    seasons = sorted({s for s in (assign_winter_season(d) for d in dates) if s is not None and s >= "2014-2015"})
     payload = {
         "generated_at": state["generated_at"],
         "today_date": state["today_date"],

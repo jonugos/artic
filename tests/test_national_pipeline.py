@@ -81,6 +81,7 @@ def test_artic_calibration_provisional_censoring_and_alphabetical_ordering():
     assert ov["national_kpis"]["total_districts"] == 20
     assert ov["national_kpis"]["total_municipalities"] == 308
     assert ov["win_dates"][0] == "2026-12-01"
+    assert "2014-2015" in ov["seasons"]
     assert ov["provisional_cutoff_date"] < ov["today_date"]
 
     uls_keys = list(ov["uls"].keys())
@@ -111,3 +112,4 @@ def test_artic_calibration_provisional_censoring_and_alphabetical_ordering():
     assert r_aud.status_code == 200
     aud = r_aud.json()
     assert aud["champion_summary"]["n_regions"] == 41
+    assert aud["audit_report"]["pre2016_untreated_holdout"]["n_regions"] == 41

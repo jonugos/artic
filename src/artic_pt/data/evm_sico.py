@@ -77,7 +77,7 @@ def _extract_evm_year_blocks(endpoint: str) -> List[Tuple[int, List[Any]]]:
     return list(zip(years, parsed))
 
 
-def sync_evm_sico(conn: sqlite3.Connection, start_year: int = 2017) -> Dict[str, Any]:
+def sync_evm_sico(conn: sqlite3.Connection, start_year: int = 2014) -> Dict[str, Any]:
     """Sync real daily SICO mortality for all 41 ULS/SRS, 20 Districts/RA, age groups, and 308 municipalities."""
     # Reverse lookup ACeS -> list of (uls_name, weight)
     aces_to_uls: Dict[str, List[Tuple[str, float]]] = {}

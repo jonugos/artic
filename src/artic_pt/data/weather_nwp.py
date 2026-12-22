@@ -16,7 +16,7 @@ from artic_pt.data.db import set_meta, utc_now_iso
 logger = logging.getLogger(__name__)
 
 LISBON_TZ = ZoneInfo("Europe/Lisbon")
-ARCHIVE_START = "2016-10-01"
+ARCHIVE_START = "2013-10-01"
 DAILY_VARS = [
     "temperature_2m_min",
     "temperature_2m_max",
@@ -122,18 +122,32 @@ def sync_national_weather(conn: sqlite3.Connection, force_full: bool = False) ->
         r["anchor"]: r["n"]
         for r in conn.execute("SELECT anchor, COUNT(*) AS n FROM synoptic_weather_daily GROUP BY anchor").fetchall()
     }
-    missing = names if force_full else [n for n in names if st_counts.get(n, 0) < 3200]
+    min_row = conn.execute("SELECT MIN(date) AS dmin, COUNT(DISTINCT anchor) AS na FROM synoptic_weather_daily").fetchone()
+    dmin = min_row["dmin"] if min_row else None
+    n_anchors = int(min_row["na"] or 0) if min_row else 0
 
     arch_rows = 0
-    if missing:
-        logger.info("Fetching national Open-Meteo archive (%s to %s) for %d anchors...", ARCHIVE_START, arch_end, len(missing))
-        arch_payloads = _fetch_batched(
+    if not force_full and n_anchors == len(names) and dmin and dmin > "2013-10-15":
+        early_end = (datetime.strptime(dmin, "%Y-%m-%d") - timedelta(days=1)).strftime("%Y-%m-%d")
+        logger.info("Backfilling pre-2016 Open-Meteo archive (%s to %s) for %d anchors...", ARCHIVE_START, early_end, len(names))
+        early_payloads = _fetch_batched(
             "https://archive-api.open-meteo.com/v1/archive",
-            missing,
-            f"start_date={ARCHIVE_START}&end_date={arch_end}",
+            names,
+            f"start_date={ARCHIVE_START}&end_date={early_end}",
             chunk_size=11,
         )
-        arch_rows = _upsert_payloads(conn, missing, arch_payloads, today_str)
+        arch_rows += _upsert_payloads(conn, names, early_payloads, today_str)
+    else:
+        missing = names if force_full else [n for n in names if st_counts.get(n, 0) < 4200]
+        if missing:
+            logger.info("Fetching national Open-Meteo archive (%s to %s) for %d anchors...", ARCHIVE_START, arch_end, len(missing))
+            arch_payloads = _fetch_batched(
+                "https://archive-api.open-meteo.com/v1/archive",
+                missing,
+                f"start_date={ARCHIVE_START}&end_date={arch_end}",
+                chunk_size=11,
+            )
+            arch_rows += _upsert_payloads(conn, missing, arch_payloads, today_str)
 
     # Always fetch incremental recent 14 days + 14-day forecast (1 single request!)
     fc_payloads = _fetch_batched(
