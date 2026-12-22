@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.backends._legacy:_Backend"
+
+[project]
+name = "artic-pt"
+version = "1.0.0"
+description = "ARTIC - Plataforma nacional aberta de vigilancia e previsao de risco crio-meteorologico em saude (Indice ARTIC, 41 ULS/SRS, 20 Distritos/RA, 308 Concelhos)."
+readme = "README.md"
+requires-python = ">=3.10"
+license = {text = "MIT"}
+authors = [
+    {name = "João Rocha Gomes"},
+]
+
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "scipy>=1.12",
+    "pyarrow>=15.0",
+    "shapely>=2.0",
+    "topojson>=1.9",
+    "scikit-learn>=1.4",
+    "lightgbm>=4.2",
+    "fastapi>=0.110",
+    "uvicorn>=0.29",
+    "requests>=2.31",
+    "matplotlib>=3.8",
+]
+
+[project.urls]
+Homepage = "https://github.com/jonugos/artic"
+Repository = "https://github.com/jonugos/artic"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]

@@ -1,0 +1,1094 @@
+<!DOCTYPE html>
+<html lang="pt">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>ARTIC: Alerta de Risco Térmico e Impacto Climático</title>
+  <link href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css" rel="stylesheet" />
+  <script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+  <script src="https://unpkg.com/topojson-client@3.1.0/dist/topojson-client.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg-dark: #0b1220;
+      --panel-bg: #111a2c;
+      --card-bg: #17233a;
+      --border: #253552;
+      --text: #e8eef7;
+      --muted: #93a7c6;
+      --accent: #38bdf8;
+      --ok: #22c55e;
+      --mod: #eab308;
+      --elev: #f59e0b;
+      --crit: #ef4444;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      height: 100%; width: 100%; overflow: hidden;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      background: var(--bg-dark); color: var(--text); font-size: 13px;
+    }
+    .topbar {
+      height: 54px; background: #0d1627; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 10px; padding: 0 14px;
+      position: relative; z-index: 30;
+    }
+    .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
+    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
+    .brand span { font-size: 11px; color: var(--muted); font-weight: 500; }
+
+    .pill-group { display: flex; background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+    .pill-btn {
+      background: transparent; border: none; color: var(--muted); padding: 5px 9px;
+      border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap;
+      transition: background 0.15s, color 0.15s;
+    }
+    .pill-btn:hover { color: var(--text); }
+    .pill-btn.active { background: #23385b; color: #fff; }
+    .pill-btn.ipma-on { background: #1e3a5f; color: #7dd3fc; }
+
+    .quick-select {
+      background: var(--card-bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 0 8px; height: 32px; line-height: 30px; font-size: 12px;
+      min-width: 155px; max-width: 215px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      cursor: pointer; outline: none;
+    }
+    .status-pill {
+      display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+      background: var(--card-bg); border: 1px solid var(--border); font-size: 11.5px; font-weight: 600;
+      white-space: nowrap;
+    }
+    .dot-r { width: 8px; height: 8px; border-radius: 50%; background: var(--crit); display: inline-block; }
+    .dot-o { width: 8px; height: 8px; border-radius: 50%; background: var(--elev); display: inline-block; }
+    .dot-y { width: 8px; height: 8px; border-radius: 50%; background: var(--mod); display: inline-block; }
+    .dot-g { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); display: inline-block; }
+
+    .spacer { flex: 1; }
+    .sync-btn {
+      background: #1d4ed8; color: #fff; border: none; border-radius: 8px; padding: 6px 11px;
+      font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap;
+    }
+    .sync-btn:hover { background: #2563eb; }
+    .sync-btn:disabled { opacity: 0.6; cursor: wait; }
+
+    .workspace { display: flex; height: calc(100vh - 54px); width: 100%; position: relative; }
+    .map-wrap { flex: 1; position: relative; height: 100%; min-width: 0; }
+    #map { width: 100%; height: 100%; }
+
+    .map-tooltip {
+      position: absolute; pointer-events: none; z-index: 25; display: none;
+      background: rgba(11, 18, 32, 0.94); border: 1px solid var(--border);
+      border-radius: 8px; padding: 8px 10px; font-size: 12px; box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+      max-width: 240px;
+    }
+
+    .timeline-bar {
+      position: absolute; left: 14px; right: 14px; bottom: 14px; z-index: 20;
+      background: rgba(13, 22, 39, 0.92); backdrop-filter: blur(8px);
+      border: 1px solid var(--border); border-radius: 12px; padding: 9px 14px;
+      display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+    }
+    .tl-btn {
+      background: var(--card-bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 6px; padding: 5px 9px; font-size: 12px; font-weight: 600; cursor: pointer;
+    }
+    .tl-btn:hover { border-color: var(--accent); }
+    .tl-slider { flex: 1; min-width: 130px; accent-color: var(--accent); cursor: pointer; }
+    .tl-date { font-weight: 700; font-size: 12.5px; min-width: 82px; text-align: center; }
+    .badge-obs { background: #1e3a5f; color: #7dd3fc; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; }
+    .badge-fc { background: #3b2459; color: #d8b4fe; padding: 2px 7px; border-radius: 999px; font-size: 10.5px; font-weight: 700; }
+    .legend-inline { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+    .leg-box { width: 10px; height: 10px; border-radius: 3px; display: inline-block; margin-right: 3px; vertical-align: -1px; }
+
+    .side-panel {
+      width: 440px; max-width: 46vw; min-width: 340px; height: 100%;
+      background: var(--panel-bg); border-left: 1px solid var(--border);
+      display: flex; flex-direction: column; z-index: 22;
+    }
+    .panel-scroll {
+      flex: 1; overflow-y: auto; padding: 14px; display: flex; flex-direction: column; gap: 12px;
+    }
+    .panel-footer {
+      border-top: 1px solid var(--border); padding: 8px 14px; font-size: 11px; color: var(--muted);
+      background: #0d1627; line-height: 1.4;
+    }
+
+    .kpi-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+    .kpi-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .kpi-label { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.4px; color: var(--muted); margin-bottom: 4px; }
+    .kpi-val { font-size: 18px; font-weight: 700; color: #fff; }
+    .kpi-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+
+    .search-input {
+      width: 100%; background: var(--card-bg); border: 1px solid var(--border); color: var(--text);
+      border-radius: 8px; padding: 8px 10px; font-size: 12.5px; outline: none;
+    }
+    .search-input:focus { border-color: var(--accent); }
+    .chip-row { display: flex; flex-wrap: wrap; gap: 5px; }
+    .chip {
+      background: var(--card-bg); border: 1px solid var(--border); color: var(--muted);
+      border-radius: 999px; padding: 3px 9px; font-size: 11px; font-weight: 600; cursor: pointer;
+    }
+    .chip.active { background: #1e3a5f; border-color: var(--accent); color: #fff; }
+
+    .uls-list { display: flex; flex-direction: column; gap: 6px; }
+    .uls-row {
+      background: var(--card-bg); border: 1px solid var(--border); border-radius: 9px;
+      padding: 8px 10px; cursor: pointer; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      transition: border-color 0.15s, transform 0.1s;
+    }
+    .uls-row:hover { border-color: var(--accent); transform: translateX(2px); }
+    .uls-row-main { min-width: 0; }
+    .uls-row-title { font-weight: 700; font-size: 12.5px; color: #fff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+    .uls-row-meta { font-size: 11px; color: var(--muted); margin-top: 2px; }
+    .artic-badge {
+      padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11.5px; white-space: nowrap; text-align: right;
+    }
+    .lvl-0 { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
+    .lvl-1 { background: rgba(234, 179, 8, 0.18); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.45); }
+    .lvl-2 { background: rgba(245, 158, 11, 0.20); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.50); }
+    .lvl-3 { background: rgba(239, 68, 68, 0.22); color: #fca5a5; border: 1px solid rgba(239, 68, 68, 0.55); }
+
+    .dossier-nav { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+    .nav-btn {
+      background: var(--card-bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 5px 9px; font-size: 11.5px; font-weight: 600; cursor: pointer;
+    }
+    .nav-btn:hover { border-color: var(--accent); }
+    .nav-btn.primary { background: #0f766e; border-color: #14b8a6; color: #fff; }
+    .dossier-title { font-size: 17px; font-weight: 800; color: #fff; line-height: 1.25; }
+    .dossier-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; }
+
+    .subtabs { display: flex; border-bottom: 1px solid var(--border); gap: 4px; }
+    .subtab {
+      flex: 1; background: transparent; border: none; border-bottom: 2px solid transparent;
+      color: var(--muted); padding: 8px 4px; font-size: 11.5px; font-weight: 700; cursor: pointer; text-align: center;
+    }
+    .subtab.active { color: var(--accent); border-bottom-color: var(--accent); }
+
+    .section-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .section-title { font-size: 11.5px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.4px; color: #cbd5e1; margin-bottom: 8px; }
+    .chart-box { position: relative; height: 175px; width: 100%; }
+
+    table.mini-table { width: 100%; border-collapse: collapse; font-size: 11.5px; }
+    table.mini-table th { text-align: left; color: var(--muted); font-weight: 600; padding: 5px 4px; border-bottom: 1px solid var(--border); }
+    table.mini-table td { padding: 5px 4px; border-bottom: 1px solid rgba(37,53,82,0.5); }
+
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2, 6, 23, 0.72); z-index: 60;
+      display: none; align-items: center; justify-content: center; padding: 16px;
+    }
+    .modal-backdrop.open { display: flex; }
+    .modal-card {
+      background: var(--panel-bg); border: 1px solid var(--border); border-radius: 12px;
+      width: 100%; max-width: 620px; padding: 16px; display: flex; flex-direction: column; gap: 10px;
+    }
+    .modal-textarea {
+      width: 100%; height: 240px; background: #09111f; color: var(--text);
+      border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: monospace; font-size: 12px; line-height: 1.45;
+    }
+    @media (max-width: 1320px) {
+      .brand span { display: none; }
+      .quick-select { min-width: 140px; max-width: 170px; }
+    }
+    @media (max-width: 1120px) {
+      .status-pill { display: none; }
+      .side-panel { width: 360px; min-width: 310px; }
+    }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-dot"></div>
+      <div>
+        <h1>ARTIC</h1>
+        <span>Alerta de Risco Térmico e Impacto Climático</span>
+      </div>
+    </div>
+
+    <div class="pill-group" id="levelSwitch">
+      <button class="pill-btn active" data-level="uls">41 ULS</button>
+      <button class="pill-btn" data-level="district">20 Distritos</button>
+      <button class="pill-btn" data-level="municipality">308 Concelhos</button>
+    </div>
+
+    <button class="pill-btn" id="btnToggleIpma" title="Mostrar/ocultar estacoes fisicas IPMA">+ Estacoes IPMA</button>
+
+    <select id="quickUlsSelect" class="quick-select" aria-label="Consulta rapida de qualquer ULS (A-Z)">
+      <option value="">Ir para ULS (41)...</option>
+    </select>
+
+    <div class="pill-group">
+      <button class="pill-btn" id="camContinente">Continente</button>
+      <button class="pill-btn" id="camAcores">Acores</button>
+      <button class="pill-btn" id="camMadeira">Madeira</button>
+    </div>
+
+    <div class="status-pill" id="nationalTrafficPill">A carregar dados...</div>
+    <div class="spacer"></div>
+    <button class="sync-btn" id="btnSync" title="Sincronizar dados e auto-calibrar modelos">Sincronizar</button>
+  </header>
+
+  <main class="workspace">
+    <div class="map-wrap">
+      <div id="map"></div>
+      <div id="mapTooltip" class="map-tooltip"></div>
+
+      <div class="timeline-bar">
+        <button class="tl-btn" id="btnPlay">Play</button>
+        <button class="tl-btn" id="btnToday">Hoje</button>
+        <input type="range" id="timeSlider" class="tl-slider" min="0" max="35" value="21" />
+        <div class="tl-date" id="tlDateLabel">----</div>
+        <span id="tlTypeBadge" class="badge-obs">Observado</span>
+        <div class="legend-inline">
+          <span><span class="leg-box" style="background:#22c55e;"></span>Baixo (&lt;35)</span>
+          <span><span class="leg-box" style="background:#eab308;"></span>Mod. (35-59)</span>
+          <span><span class="leg-box" style="background:#f59e0b;"></span>Elev. (60-79)</span>
+          <span><span class="leg-box" style="background:#ef4444;"></span>Crit. (&gt;=80)</span>
+        </div>
+      </div>
+    </div>
+
+    <aside class="side-panel">
+      <div class="panel-scroll" id="panelContent">
+        <div style="color: var(--muted); padding: 20px; text-align: center;">A carregar plataforma ARTIC...</div>
+      </div>
+      <footer class="panel-footer">
+        Desenvolvido por João Rocha Gomes | Dados Abertos: DGS eVM/SICO, IPMA, SNS, INE, Open-Meteo
+      </footer>
+    </aside>
+  </main>
+
+  <div class="modal-backdrop" id="comunicadoModal">
+    <div class="modal-card">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong style="font-size:14px;">Minuta de Comunicado Tecnico Regional</strong>
+        <button class="nav-btn" id="btnCloseModal">Fechar</button>
+      </div>
+      <textarea id="comunicadoText" class="modal-textarea"></textarea>
+      <div style="display:flex; justify-content:flex-end; gap:8px;">
+        <button class="nav-btn primary" id="btnCopyComunicado">Copiar Texto</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const STATE = {
+      overview: null,
+      level: "uls",
+      showIpma: false,
+      dayIdx: 0,
+      playing: false,
+      playTimer: null,
+      selectedRegion: null,
+      dossierTab: "forecast",
+      filterMacro: "Todas",
+      filterAlertOnly: false,
+      filterQuery: "",
+      sortMode: "alpha", // Default strict A-Z alphabetical order
+      geoCache: {},
+      charts: {},
+      orderedUlsIds: [],
+    };
+
+    // Macro-regions strictly sorted alphabetically A-Z
+    const MACRO_GROUPS = [
+      "Açores e Madeira",
+      "Alentejo",
+      "Algarve",
+      "Centro",
+      "Lisboa e Vale do Tejo",
+      "Norte",
+    ];
+
+    function ptCompare(a, b) {
+      return String(a || "").localeCompare(String(b || ""), "pt", { sensitivity: "base" });
+    }
+
+    function fmtNum(v, d = 1) {
+      return (v != null && Number.isFinite(Number(v))) ? Number(v).toFixed(d) : "-";
+    }
+
+    function articColor(val) {
+      if (val == null || Number.isNaN(val)) return "#1e293b";
+      if (val >= 80.0) return "#ef4444";
+      if (val >= 60.0) return "#f59e0b";
+      if (val >= 35.0) return "#eab308";
+      if (val >= 20.0) return "#10b981";
+      if (val >= 10.0) return "#0284c7";
+      if (val >= 4.0) return "#1d4ed8";
+      return "#1e293b";
+    }
+
+    function levelClass(val) {
+      if (val >= 80.0) return "lvl-3";
+      if (val >= 60.0) return "lvl-2";
+      if (val >= 35.0) return "lvl-1";
+      return "lvl-0";
+    }
+
+    function levelShort(val) {
+      if (val >= 80.0) return "Critico";
+      if (val >= 60.0) return "Elevado";
+      if (val >= 35.0) return "Moderado";
+      return "Baixo";
+    }
+
+    function destroyCharts() {
+      Object.values(STATE.charts).forEach((c) => { if (c) c.destroy(); });
+      STATE.charts = {};
+    }
+
+    const map = new maplibregl.Map({
+      container: "map",
+      style: {
+        version: 8,
+        sources: {
+          esriDark: {
+            type: "raster",
+            tiles: ["https://server.arcgisonline.com/ArcGIS/rest/services/Canvas/World_Dark_Gray_Base/MapServer/tile/{z}/{y}/{x}"],
+            tileSize: 256,
+            attribution: "Tiles: Esri | Dados: DGS/SICO, IPMA, SNS, Open-Meteo",
+          },
+        },
+        layers: [{ id: "basemap", type: "raster", source: "esriDark" }],
+      },
+      center: [-8.1, 39.6],
+      zoom: 6.1,
+      minZoom: 4.2,
+      maxZoom: 12.5,
+      attributionControl: false,
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "top-left");
+    map.addControl(new maplibregl.AttributionControl({ compact: true }), "top-right");
+
+    async function loadTopoGeoJSON(url) {
+      if (STATE.geoCache[url]) return STATE.geoCache[url];
+      const resp = await fetch(url);
+      const topo = await resp.json();
+      const objKey = Object.keys(topo.objects)[0];
+      const fc = topojson.feature(topo, topo.objects[objKey]);
+      STATE.geoCache[url] = fc;
+      return fc;
+    }
+
+    function buildEnrichedGeoJSON(level) {
+      const ov = STATE.overview;
+      const idx = STATE.dayIdx;
+      const urlMap = {
+        uls: "/geo/pt_uls_41.topojson",
+        district: "/geo/pt_districts_20.topojson",
+        municipality: "/geo/pt_municipalities_308.topojson",
+      };
+      const base = STATE.geoCache[urlMap[level]];
+      if (!base || !ov) return null;
+      const dict = level === "uls" ? ov.uls : (level === "district" ? ov.districts : ov.municipalities);
+      const features = base.features.map((f) => {
+        const key = level === "municipality"
+          ? (dict[`${f.properties.name} (${f.properties.district})`] ? `${f.properties.name} (${f.properties.district})` : f.properties.name)
+          : f.properties.id;
+        const rec = dict[key];
+        const artic = rec && rec.artic_series ? rec.artic_series[idx] : 0;
+        const tmin = rec && rec.tmin_series ? rec.tmin_series[idx] : null;
+        const phen = rec && rec.phenom_series ? rec.phenom_series[idx] : 0;
+        return {
+          type: "Feature",
+          geometry: f.geometry,
+          properties: {
+            ...f.properties,
+            _key: key,
+            _artic: artic ?? 0,
+            _tmin: tmin,
+            _phen: phen,
+            _color: articColor(artic),
+            _selected: STATE.selectedRegion && STATE.selectedRegion.id === key && STATE.selectedRegion.level === level ? 1 : 0,
+          },
+        };
+      });
+      return { type: "FeatureCollection", features };
+    }
+
+    function buildIpmaGeoJSON() {
+      const sts = (STATE.overview && STATE.overview.ipma_stations) || [];
+      return {
+        type: "FeatureCollection",
+        features: sts.map((s) => ({
+          type: "Feature",
+          geometry: { type: "Point", coordinates: [s.lon, s.lat] },
+          properties: {
+            name: s.name,
+            uls: s.uls || "",
+            temp: s.latest_temp_c != null ? s.latest_temp_c : s.min_temp_24h_c,
+            tmin24: s.min_temp_24h_c,
+            wind: s.wind_kmh,
+            precip: s.precip_24h_mm,
+          },
+        })),
+      };
+    }
+
+    function updateMapSource() {
+      if (!map.isStyleLoaded() || !STATE.overview) return;
+      const fc = buildEnrichedGeoJSON(STATE.level);
+      if (!fc) return;
+
+      if (map.getSource("regions")) {
+        map.getSource("regions").setData(fc);
+      } else {
+        map.addSource("regions", { type: "geojson", data: fc });
+        map.addLayer({
+          id: "regions-fill",
+          type: "fill",
+          source: "regions",
+          paint: { "fill-color": ["get", "_color"], "fill-opacity": 0.74 },
+        });
+        map.addLayer({
+          id: "regions-line",
+          type: "line",
+          source: "regions",
+          paint: {
+            "line-color": ["case", ["==", ["get", "_selected"], 1], "#38bdf8", "#334155"],
+            "line-width": ["case", ["==", ["get", "_selected"], 1], 3.0, 1.0],
+          },
+        });
+
+        const tt = document.getElementById("mapTooltip");
+        map.on("mousemove", "regions-fill", (e) => {
+          map.getCanvas().style.cursor = "pointer";
+          const p = e.features[0].properties;
+          const phenLbl = (STATE.overview.phenomenon_labels || {})[String(p._phen)] || "Normal";
+          tt.style.display = "block";
+          tt.style.left = Math.min(e.point.x + 14, map.getContainer().clientWidth - 250) + "px";
+          tt.style.top = Math.max(10, e.point.y - 12) + "px";
+          tt.innerHTML =
+            `<div style="font-weight:700; color:#fff; margin-bottom:3px;">${p._key}</div>` +
+            `<div>ARTIC: <strong>${fmtNum(p._artic, 1)} / 100</strong> (${levelShort(Number(p._artic))})</div>` +
+            `<div>Tmin: <strong>${p._tmin != null ? fmtNum(p._tmin, 1) + " C" : "N/A"}</strong></div>` +
+            `<div style="color:#93a7c6; font-size:11px; margin-top:2px;">${phenLbl}</div>`;
+        });
+        map.on("mouseleave", "regions-fill", () => {
+          map.getCanvas().style.cursor = "";
+          tt.style.display = "none";
+        });
+        map.on("click", "regions-fill", (e) => {
+          const p = e.features[0].properties;
+          openRegionDossier(STATE.level, p._key);
+        });
+      }
+
+      const ipmaFc = buildIpmaGeoJSON();
+      if (map.getSource("ipma-stations")) {
+        map.getSource("ipma-stations").setData(ipmaFc);
+      } else {
+        map.addSource("ipma-stations", { type: "geojson", data: ipmaFc });
+        map.addLayer({
+          id: "ipma-dots",
+          type: "circle",
+          source: "ipma-stations",
+          layout: { visibility: STATE.showIpma ? "visible" : "none" },
+          paint: {
+            "circle-radius": 4.2,
+            "circle-color": "#38bdf8",
+            "circle-stroke-color": "#0b1220",
+            "circle-stroke-width": 1.2,
+          },
+        });
+      }
+      if (map.getLayer("ipma-dots")) {
+        map.setLayoutProperty("ipma-dots", "visibility", STATE.showIpma ? "visible" : "none");
+      }
+    }
+
+    function populateQuickUlsDropdown() {
+      const sel = document.getElementById("quickUlsSelect");
+      const ov = STATE.overview;
+      if (!ov) return;
+      sel.innerHTML = `<option value="">Ir para ULS (41)...</option>`;
+      // Flat strict alphabetical A-Z list of all 41 ULS/SRS
+      const sortedUls = Object.values(ov.uls).sort((a, b) => ptCompare(a.name, b.name));
+      STATE.orderedUlsIds = sortedUls.map((u) => u.id);
+      sortedUls.forEach((u) => {
+        const opt = document.createElement("option");
+        opt.value = u.id;
+        opt.textContent = `${u.name} (ARTIC ${fmtNum(u.summary.peak_artic_9d, 1)})`;
+        sel.appendChild(opt);
+      });
+    }
+
+    function updateHeaderAndTimeline() {
+      const ov = STATE.overview;
+      if (!ov) return;
+      const k = ov.national_kpis;
+      document.getElementById("nationalTrafficPill").innerHTML =
+        `<span class="dot-r"></span>${k.uls_critico} Crit &nbsp;` +
+        `<span class="dot-o"></span>${k.uls_elevado} Elev &nbsp;` +
+        `<span class="dot-y"></span>${k.uls_moderado} Mod &nbsp;` +
+        `<span class="dot-g"></span>${k.uls_baixo} Baixo`;
+
+      const dtStr = ov.win_dates[STATE.dayIdx] || ov.today_date;
+      document.getElementById("tlDateLabel").textContent = dtStr;
+      const badge = document.getElementById("tlTypeBadge");
+      if (STATE.dayIdx > ov.today_win_idx) {
+        badge.className = "badge-fc";
+        badge.textContent = `Previsao +${STATE.dayIdx - ov.today_win_idx}d`;
+      } else if (STATE.dayIdx === ov.today_win_idx) {
+        badge.className = "badge-obs";
+        badge.textContent = "Hoje";
+      } else {
+        badge.className = "badge-obs";
+        badge.textContent = "Observado";
+      }
+    }
+
+    function renderNationalOverviewPanel() {
+      destroyCharts();
+      const ov = STATE.overview;
+      if (!ov) return;
+      const k = ov.national_kpis;
+      const champ = ov.champion_summary || {};
+      const skillGain = champ.skill_gain_vs_baseline_pct != null ? `+${champ.skill_gain_vs_baseline_pct}%` : "N/A";
+
+      let ulsArr = Object.values(ov.uls);
+      if (STATE.filterMacro !== "Todas") {
+        ulsArr = ulsArr.filter((u) => u.macro_region === STATE.filterMacro);
+      }
+      if (STATE.filterAlertOnly) {
+        ulsArr = ulsArr.filter((u) => u.summary.peak_level_9d >= 1);
+      }
+      if (STATE.filterQuery.trim()) {
+        const q = STATE.filterQuery.trim().toLowerCase();
+        ulsArr = ulsArr.filter(
+          (u) =>
+            u.name.toLowerCase().includes(q) ||
+            u.macro_region.toLowerCase().includes(q) ||
+            (u.districts || []).some((d) => d.toLowerCase().includes(q))
+        );
+      }
+      if (STATE.sortMode === "risk") {
+        ulsArr.sort((a, b) => b.summary.peak_artic_9d - a.summary.peak_artic_9d || ptCompare(a.name, b.name));
+      } else {
+        ulsArr.sort((a, b) => ptCompare(a.name, b.name));
+      }
+
+      const macroBtns = ["Todas", ...MACRO_GROUPS]
+        .map((m) => {
+          const shortLbl = m === "Lisboa e Vale do Tejo" ? "LVT" : (m === "Açores e Madeira" ? "Açores/Mad." : m);
+          return `<button class="chip ${STATE.filterMacro === m ? "active" : ""}" data-macro="${m}">${shortLbl}</button>`;
+        })
+        .join("");
+
+      const rowsHtml = ulsArr
+        .map((u) => {
+          const s = u.summary;
+          return `
+            <div class="uls-row" data-open-uls="${u.id}">
+              <div class="uls-row-main">
+                <div class="uls-row-title">${u.name}</div>
+                <div class="uls-row-meta">${u.macro_region} | Tmin ${fmtNum(s.today_tmin_c, 1)} C | ${s.today_phenom_label || "Normal"}</div>
+              </div>
+              <div class="artic-badge ${levelClass(s.peak_artic_9d)}">
+                ARTIC ${fmtNum(s.peak_artic_9d, 1)}<div style="font-size:10px; font-weight:500;">${levelShort(s.peak_artic_9d)}</div>
+              </div>
+            </div>`;
+        })
+        .join("");
+
+      const warnHtml = (ov.ipma_warnings || []).slice(0, 6).map((w) =>
+        `<div style="font-size:11.5px; padding:4px 0; border-bottom:1px solid rgba(37,53,82,0.5);">
+          <strong style="color:${w.level === "red" ? "#fca5a5" : (w.level === "orange" ? "#fcd34d" : "#fde047")};">[${w.level.toUpperCase()}] ${w.district}</strong> - ${w.awareness_type}
+        </div>`
+      ).join("") || `<div style="color:var(--muted); font-size:11.5px;">Sem avisos meteorologicos ativos de nivel Amarelo/Laranja/Vermelho.</div>`;
+
+      const container = document.getElementById("panelContent");
+      container.innerHTML = `
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">ULS Elevado / Critico (9d)</div>
+            <div class="kpi-val">${k.uls_critico + k.uls_elevado} <span style="font-size:12px; color:var(--muted);">/ ${k.total_uls}</span></div>
+            <div class="kpi-sub">${k.uls_critico} Critico | ${k.uls_elevado} Elevado | ${k.uls_moderado} Mod.</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Pico Nacional ARTIC (14d)</div>
+            <div class="kpi-val">${fmtNum(k.max_artic_14d, 1)} <span style="font-size:12px; color:var(--muted);">/ 100</span></div>
+            <div class="kpi-sub" style="white-space:nowrap; overflow:hidden; text-overflow:ellipsis;">${k.top_risk_uls}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Rede IPMA em Tempo Real</div>
+            <div class="kpi-val">${k.live_ipma_stations}</div>
+            <div class="kpi-sub">${k.active_ipma_warnings} avisos distritais ativos</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Auto-Melhoria (RMSE)</div>
+            <div class="kpi-val" style="color:#86efac;">${skillGain}</div>
+            <div class="kpi-sub">${champ.n_promoted_hybrid || 0} ULS em Hibrido DLNM+LGBM</div>
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <div class="section-title" style="margin:0;">Consulta Rapida - 41 ULS/SRS (${ulsArr.length})</div>
+            <button class="chip ${STATE.sortMode === "alpha" ? "active" : ""}" id="btnToggleSort">${STATE.sortMode === "alpha" ? "Ordem: A-Z" : "Ordem: Risco"}</button>
+          </div>
+          <input type="text" id="ulsSearchInput" class="search-input" placeholder="Pesquisar ULS ou distrito..." value="${STATE.filterQuery}" />
+          <div class="chip-row" style="margin-top:8px;">
+            ${macroBtns}
+            <button class="chip ${STATE.filterAlertOnly ? "active" : ""}" id="btnFilterAlert">ARTIC &gt;= 35</button>
+          </div>
+          <div class="uls-list" style="margin-top:10px;">
+            ${rowsHtml || '<div style="color:var(--muted); padding:10px;">Nenhuma ULS corresponde ao filtro.</div>'}
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">Avisos Oficiais IPMA Ativos (A-Z)</div>
+          ${warnHtml}
+        </div>
+      `;
+
+      document.getElementById("ulsSearchInput").addEventListener("input", (e) => {
+        STATE.filterQuery = e.target.value;
+        renderNationalOverviewPanel();
+      });
+      document.getElementById("btnToggleSort").addEventListener("click", () => {
+        STATE.sortMode = STATE.sortMode === "alpha" ? "risk" : "alpha";
+        renderNationalOverviewPanel();
+      });
+      document.getElementById("btnFilterAlert").addEventListener("click", () => {
+        STATE.filterAlertOnly = !STATE.filterAlertOnly;
+        renderNationalOverviewPanel();
+      });
+      container.querySelectorAll("[data-macro]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          STATE.filterMacro = btn.dataset.macro;
+          renderNationalOverviewPanel();
+        });
+      });
+      container.querySelectorAll("[data-open-uls]").forEach((row) => {
+        row.addEventListener("click", () => openRegionDossier("uls", row.dataset.openUls));
+      });
+    }
+
+    async function openRegionDossier(level, regionId) {
+      try {
+        const resp = await fetch(`/api/region/${encodeURIComponent(level)}/${encodeURIComponent(regionId)}`);
+        if (!resp.ok) return;
+        const dossier = await resp.json();
+        STATE.selectedRegion = { level: dossier.level, id: dossier.region_id, dossier };
+        STATE.dossierTab = "forecast";
+        if (dossier.level === "uls") {
+          document.getElementById("quickUlsSelect").value = dossier.region_id;
+        }
+        if (dossier.meta && dossier.meta.bbox && dossier.meta.bbox.length === 4) {
+          const [minx, miny, maxx, maxy] = dossier.meta.bbox;
+          map.fitBounds([[minx, miny], [maxx, maxy]], { padding: 70, maxZoom: 9.2, duration: 750 });
+        }
+        updateMapSource();
+        renderRegionDossierPanel();
+      } catch (err) {
+        console.error(err);
+      }
+    }
+
+    function stepUls(delta) {
+      if (!STATE.orderedUlsIds.length || !STATE.selectedRegion) return;
+      const idx = STATE.orderedUlsIds.indexOf(STATE.selectedRegion.id);
+      if (idx === -1) return;
+      const nextIdx = (idx + delta + STATE.orderedUlsIds.length) % STATE.orderedUlsIds.length;
+      openRegionDossier("uls", STATE.orderedUlsIds[nextIdx]);
+    }
+
+    function renderRegionDossierPanel() {
+      destroyCharts();
+      const sel = STATE.selectedRegion;
+      if (!sel || !sel.dossier) { renderNationalOverviewPanel(); return; }
+      const d = sel.dossier;
+      const s = d.summary;
+      const ev = d.evaluation || {};
+
+      const container = document.getElementById("panelContent");
+      container.innerHTML = `
+        <div class="dossier-nav">
+          <button class="nav-btn" id="btnBackAll">&lt;- Todas as 41 ULS</button>
+          <div style="display:flex; gap:4px;">
+            <button class="nav-btn" id="btnPrevUls" title="ULS anterior (A-Z)">&lt;</button>
+            <button class="nav-btn" id="btnNextUls" title="Proxima ULS (A-Z)">&gt;</button>
+            <button class="nav-btn primary" id="btnOpenComunicado">Comunicado</button>
+          </div>
+        </div>
+
+        <div>
+          <div class="dossier-title">${d.region_id}</div>
+          <div class="dossier-sub">${d.meta.macro_region || ""} | Pop: ${(d.meta.pop || 0).toLocaleString("pt-PT")} | &gt;=65a: ${d.meta.elderly_pct || "-"}% | Modelo: ${d.champion_model}</div>
+        </div>
+
+        <div class="kpi-grid">
+          <div class="kpi-card">
+            <div class="kpi-label">ARTIC Hoje (0 - 100)</div>
+            <div class="kpi-val">${fmtNum(s.today_artic, 1)} <span class="artic-badge ${levelClass(s.today_artic)}" style="font-size:10px; padding:2px 6px;">${levelShort(s.today_artic)}</span></div>
+            <div class="kpi-sub">Mod: 35 | Elev: 60 | Crit: 80</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Pico ARTIC 9d / 14d</div>
+            <div class="kpi-val">${fmtNum(s.peak_artic_9d, 1)} <span style="font-size:13px; color:var(--muted);">/ ${fmtNum(s.peak_artic_14d, 1)}</span></div>
+            <div class="kpi-sub">Pico em ${s.peak_date_14d || "-"}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Meteorologia Hoje</div>
+            <div class="kpi-val">${fmtNum(s.today_tmin_c, 1)} C <span style="font-size:12px; color:var(--muted);">(ST ${fmtNum(s.today_tapp_min_c, 1)} C)</span></div>
+            <div class="kpi-sub">${s.today_phenom_label || "Normal"}</div>
+          </div>
+          <div class="kpi-card">
+            <div class="kpi-label">Obitos Prev. / Esperados</div>
+            <div class="kpi-val">${fmtNum(s.today_pred_deaths, 1)} <span style="font-size:12px; color:var(--muted);">vs ${fmtNum(s.today_baseline_deaths, 1)}</span></div>
+            <div class="kpi-sub">Excesso: ${s.today_excess_deaths >= 0 ? "+" : ""}${fmtNum(s.today_excess_deaths, 2)}/dia | Bias IPMA: ${d.bias_c >= 0 ? "+" : ""}${fmtNum(d.bias_c, 2)} C</div>
+          </div>
+        </div>
+
+        <div class="subtabs">
+          <button class="subtab ${STATE.dossierTab === "forecast" ? "active" : ""}" data-tab="forecast">Previsao 14d</button>
+          <button class="subtab ${STATE.dossierTab === "local" ? "active" : ""}" data-tab="local">Concelhos &amp; IPMA</button>
+          <button class="subtab ${STATE.dossierTab === "history" ? "active" : ""}" data-tab="history">Historico &amp; IA</button>
+        </div>
+
+        <div id="dossierTabBody"></div>
+      `;
+
+      document.getElementById("btnBackAll").addEventListener("click", () => {
+        STATE.selectedRegion = null;
+        document.getElementById("quickUlsSelect").value = "";
+        updateMapSource();
+        renderNationalOverviewPanel();
+      });
+      document.getElementById("btnPrevUls").addEventListener("click", () => stepUls(-1));
+      document.getElementById("btnNextUls").addEventListener("click", () => stepUls(1));
+      document.getElementById("btnOpenComunicado").addEventListener("click", () => {
+        document.getElementById("comunicadoText").value = d.comunicado_draft || "";
+        document.getElementById("comunicadoModal").classList.add("open");
+      });
+      container.querySelectorAll("[data-tab]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          STATE.dossierTab = btn.dataset.tab;
+          renderRegionDossierPanel();
+        });
+      });
+
+      const body = document.getElementById("dossierTabBody");
+      if (STATE.dossierTab === "forecast") {
+        renderForecastTab(body, d);
+      } else if (STATE.dossierTab === "local") {
+        renderLocalTab(body, d);
+      } else {
+        renderHistoryTab(body, d, ev);
+      }
+    }
+
+    function renderForecastTab(body, d) {
+      const ws = d.window_series;
+      const labels = d.win_dates.map((dt) => dt.slice(5));
+      body.innerHTML = `
+        <div class="section-card" style="margin-bottom:10px;">
+          <div class="section-title">Evolucao ARTIC (1 Dezembro + Previsao 14d)</div>
+          <div class="chart-box"><canvas id="chartArtic"></canvas></div>
+        </div>
+        <div class="section-card" style="margin-bottom:10px;">
+          <div class="section-title">Obitos SICO vs Baseline Serfling vs Previsao DLNM</div>
+          <div class="chart-box"><canvas id="chartDeaths"></canvas></div>
+        </div>
+        <div class="section-card">
+          <div class="section-title">Atribuicao Causal (Excesso Diario: Frio vs Fenomenos vs Gripe)</div>
+          <div class="chart-box"><canvas id="chartAttrib"></canvas></div>
+        </div>
+      `;
+
+      const commonOpts = {
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 10, font: { size: 10.5 } } } },
+        scales: {
+          x: { ticks: { color: "#93a7c6", maxTicksLimit: 8, font: { size: 10 } }, grid: { color: "rgba(37,53,82,0.35)" } },
+          y: { ticks: { color: "#93a7c6", font: { size: 10 } }, grid: { color: "rgba(37,53,82,0.35)" } },
+        },
+      };
+
+      STATE.charts.artic = new Chart(document.getElementById("chartArtic"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "ARTIC (0-100)", data: ws.artic, borderColor: "#38bdf8", backgroundColor: "rgba(56,189,248,0.16)", fill: true, tension: 0.25, pointRadius: 1.5 },
+            { label: "Moderado (35)", data: labels.map(() => 35), borderColor: "#eab308", borderDash: [3, 3], pointRadius: 0, borderWidth: 1.1 },
+            { label: "Elevado (60)", data: labels.map(() => 60), borderColor: "#f59e0b", borderDash: [4, 4], pointRadius: 0, borderWidth: 1.3 },
+            { label: "Critico (80)", data: labels.map(() => 80), borderColor: "#ef4444", borderDash: [4, 4], pointRadius: 0, borderWidth: 1.3 },
+          ],
+        },
+        options: { ...commonOpts, scales: { ...commonOpts.scales, y: { ...commonOpts.scales.y, min: 0, max: 100 } } },
+      });
+
+      STATE.charts.deaths = new Chart(document.getElementById("chartDeaths"), {
+        type: "line",
+        data: {
+          labels,
+          datasets: [
+            { label: "SICO Observado", data: ws.deaths_obs, borderColor: "#f8fafc", backgroundColor: "#f8fafc", pointRadius: 2, borderWidth: 1.2, spanGaps: true },
+            { label: "Baseline Serfling", data: ws.baseline, borderColor: "#64748b", borderDash: [4, 3], pointRadius: 0, borderWidth: 1.4 },
+            { label: "Previsao Modelo", data: ws.pred_deaths, borderColor: "#f59e0b", pointRadius: 0, borderWidth: 2 },
+          ],
+        },
+        options: commonOpts,
+      });
+
+      STATE.charts.attrib = new Chart(document.getElementById("chartAttrib"), {
+        type: "bar",
+        data: {
+          labels,
+          datasets: [
+            { label: "Frio (DLNM)", data: ws.excess_cold, backgroundColor: "#38bdf8", stack: "s1" },
+            { label: "Vento/Fenomenos", data: ws.excess_phen, backgroundColor: "#a855f7", stack: "s1" },
+            { label: "Gripe SNS", data: ws.excess_flu, backgroundColor: "#f59e0b", stack: "s1" },
+          ],
+        },
+        options: { ...commonOpts, scales: { ...commonOpts.scales, x: { ...commonOpts.scales.x, stacked: true }, y: { ...commonOpts.scales.y, stacked: true } } },
+      });
+    }
+
+    function renderLocalTab(body, d) {
+      const muns = (d.municipalities || []).slice().sort((a, b) => ptCompare(a.name, b.name));
+      const mRows = muns.map((m) =>
+        `<tr>
+          <td><strong>${m.name}</strong><div style="font-size:10px; color:var(--muted);">${m.elev_m} m | ${m.elderly_pct}% &gt;=65a</div></td>
+          <td><span class="artic-badge ${levelClass(m.today_artic)}" style="padding:2px 6px; font-size:10.5px;">${fmtNum(m.today_artic, 1)}</span></td>
+          <td>${fmtNum(m.today_tmin_c, 1)} C</td>
+          <td style="color:var(--muted);">${m.today_phenom_label}</td>
+        </tr>`
+      ).join("") || `<tr><td colspan="4" style="color:var(--muted);">Sem concelhos associados.</td></tr>`;
+
+      const sts = (d.ipma_stations || []).slice().sort((a, b) => ptCompare(a.name, b.name));
+      const sRows = sts.map((st) =>
+        `<tr>
+          <td><strong>${st.name}</strong><div style="font-size:10px; color:var(--muted);">${st.municipality || ""}</div></td>
+          <td>${st.latest_temp_c != null ? fmtNum(st.latest_temp_c, 1) + " C" : "-"}</td>
+          <td>${st.min_temp_24h_c != null ? fmtNum(st.min_temp_24h_c, 1) + " C" : "-"}</td>
+          <td>${st.wind_kmh != null ? fmtNum(st.wind_kmh, 0) + " km/h" : "-"}</td>
+        </tr>`
+      ).join("") || `<tr><td colspan="4" style="color:var(--muted);">Sem estacoes fisicas IPMA dentro do poligono (usada interpolacao sinotica).</td></tr>`;
+
+      const warns = (d.ipma_warnings || []).slice().sort((a, b) => ptCompare(a.district, b.district) || ptCompare(a.awareness_type, b.awareness_type));
+      const wRows = warns.map((w) =>
+        `<div style="font-size:11.5px; padding:4px 0;"><strong>[${w.level.toUpperCase()}] ${w.district}</strong> - ${w.awareness_type}</div>`
+      ).join("") || `<div style="color:var(--muted); font-size:11.5px;">Sem avisos IPMA ativos nesta regiao.</div>`;
+
+      body.innerHTML = `
+        <div class="section-card" style="margin-bottom:10px;">
+          <div class="section-title">Concelhos da Regiao - A-Z (${muns.length})</div>
+          <table class="mini-table">
+            <thead><tr><th>Concelho</th><th>ARTIC</th><th>Tmin</th><th>Fenomeno</th></tr></thead>
+            <tbody>${mRows}</tbody>
+          </table>
+        </div>
+        <div class="section-card" style="margin-bottom:10px;">
+          <div class="section-title">Estacoes Fisicas IPMA - A-Z (${sts.length})</div>
+          <table class="mini-table">
+            <thead><tr><th>Estacao</th><th>Atual</th><th>Min 24h</th><th>Vento</th></tr></thead>
+            <tbody>${sRows}</tbody>
+          </table>
+        </div>
+        <div class="section-card">
+          <div class="section-title">Avisos IPMA na Area (A-Z)</div>
+          ${wRows}
+        </div>
+      `;
+    }
+
+    async function renderHistoryTab(body, d, ev) {
+      const seasons = (STATE.overview && STATE.overview.seasons) || ["2026-2027"];
+      const latestSeason = seasons[seasons.length - 1];
+      const runs = (STATE.overview && STATE.overview.self_improvement_runs) || [];
+
+      const runRows = runs.map((r) =>
+        `<tr>
+          <td>${r.cycle_label}</td>
+          <td>${fmtNum(r.mean_rmse_baseline, 3)}</td>
+          <td>${fmtNum(r.mean_rmse_dlnm, 3)}</td>
+          <td><strong>${fmtNum(r.mean_rmse_champion, 3)}</strong></td>
+          <td style="color:#86efac;">+${fmtNum(r.skill_gain_vs_baseline_pct, 1)}%</td>
+        </tr>`
+      ).join("");
+
+      body.innerHTML = `
+        <div class="section-card" style="margin-bottom:10px;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+            <div class="section-title" style="margin:0;">Historico Multi-Inverno (1 Dez - 31 Mar)</div>
+            <select id="seasonSelect" class="quick-select" style="min-width:110px; padding:0 6px; height:28px;">
+              ${seasons.slice().reverse().map((sn) => `<option value="${sn}">${sn}</option>`).join("")}
+            </select>
+          </div>
+          <div class="chart-box"><canvas id="chartHistory"></canvas></div>
+        </div>
+
+        <div class="section-card" style="margin-bottom:10px;">
+          <div class="section-title">Validacao Out-of-Sample desta Regiao (2023 - 2026)</div>
+          <div style="font-size:12px; line-height:1.6;">
+            RMSE Serfling Baseline: <strong>${ev.rmse_baseline ?? "N/A"}</strong> |
+            RMSE DLNM: <strong>${ev.rmse_dlnm ?? "N/A"}</strong> |
+            RMSE Champion: <strong style="color:#86efac;">${ev.rmse_champion ?? "N/A"}</strong><br/>
+            Ganho vs Baseline: <strong style="color:#86efac;">${ev.skill_gain_pct != null ? "+" + ev.skill_gain_pct + "%" : "N/A"}</strong> |
+            Peso Hibrido LGBM: <strong>${ev.promoted_hybrid_weight ?? 0}</strong> |
+            Limiares Locais: P25=${d.p25_cold} C, P08=${d.p08_cold} C
+          </div>
+        </div>
+
+        <div class="section-card">
+          <div class="section-title">Ciclos de Auto-Melhoria (Nacional - 41 ULS)</div>
+          <table class="mini-table">
+            <thead><tr><th>Ciclo</th><th>Base</th><th>DLNM</th><th>Champ</th><th>Ganho</th></tr></thead>
+            <tbody>${runRows}</tbody>
+          </table>
+        </div>
+      `;
+
+      async function loadSeasonChart(seasonStr) {
+        const resp = await fetch(`/api/history/${encodeURIComponent(d.level)}/${encodeURIComponent(d.region_id)}?season=${encodeURIComponent(seasonStr)}`);
+        if (!resp.ok) return;
+        const h = await resp.json();
+        const canvas = document.getElementById("chartHistory");
+        if (!canvas) return;
+        if (STATE.charts.history) STATE.charts.history.destroy();
+        STATE.charts.history = new Chart(canvas, {
+          type: "line",
+          data: {
+            labels: h.dates.map((x) => x.slice(5)),
+            datasets: [
+              { label: "ARTIC Regional", data: h.artic, borderColor: "#38bdf8", pointRadius: 0, borderWidth: 1.8 },
+              { label: "Media Nacional ARTIC", data: h.artic_nacional_mean, borderColor: "#f59e0b", borderDash: [4, 3], pointRadius: 0, borderWidth: 1.3 },
+            ],
+          },
+          options: {
+            responsive: true,
+            maintainAspectRatio: false,
+            plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 10, font: { size: 10.5 } } } },
+            scales: {
+              x: { ticks: { color: "#93a7c6", maxTicksLimit: 8, font: { size: 10 } }, grid: { color: "rgba(37,53,82,0.35)" } },
+              y: { min: 0, max: 100, ticks: { color: "#93a7c6", font: { size: 10 } }, grid: { color: "rgba(37,53,82,0.35)" } },
+            },
+          },
+        });
+      }
+
+      document.getElementById("seasonSelect").addEventListener("change", (e) => loadSeasonChart(e.target.value));
+      await loadSeasonChart(latestSeason);
+    }
+
+    async function bootstrap() {
+      const [ovResp] = await Promise.all([
+        fetch("/api/national/overview"),
+        loadTopoGeoJSON("/geo/pt_uls_41.topojson"),
+        loadTopoGeoJSON("/geo/pt_districts_20.topojson"),
+        loadTopoGeoJSON("/geo/pt_municipalities_308.topojson"),
+      ]);
+      STATE.overview = await ovResp.json();
+      STATE.dayIdx = STATE.overview.today_win_idx;
+      const slider = document.getElementById("timeSlider");
+      slider.max = Math.max(0, STATE.overview.win_dates.length - 1);
+      slider.value = STATE.dayIdx;
+
+      populateQuickUlsDropdown();
+      updateHeaderAndTimeline();
+      renderNationalOverviewPanel();
+      if (map.isStyleLoaded()) {
+        updateMapSource();
+      } else {
+        map.once("load", updateMapSource);
+      }
+    }
+
+    document.getElementById("levelSwitch").addEventListener("click", (e) => {
+      const btn = e.target.closest("[data-level]");
+      if (!btn) return;
+      STATE.level = btn.dataset.level;
+      document.querySelectorAll("#levelSwitch .pill-btn").forEach((b) => b.classList.toggle("active", b === btn));
+      updateMapSource();
+    });
+
+    document.getElementById("btnToggleIpma").addEventListener("click", (e) => {
+      STATE.showIpma = !STATE.showIpma;
+      e.target.classList.toggle("ipma-on", STATE.showIpma);
+      updateMapSource();
+    });
+
+    document.getElementById("quickUlsSelect").addEventListener("change", (e) => {
+      if (e.target.value) {
+        STATE.level = "uls";
+        document.querySelectorAll("#levelSwitch .pill-btn").forEach((b) => b.classList.toggle("active", b.dataset.level === "uls"));
+        openRegionDossier("uls", e.target.value);
+      }
+    });
+
+    document.getElementById("camContinente").addEventListener("click", () => map.flyTo({ center: [-8.1, 39.6], zoom: 6.1, duration: 700 }));
+    document.getElementById("camAcores").addEventListener("click", () => map.flyTo({ center: [-27.8, 38.4], zoom: 6.4, duration: 700 }));
+    document.getElementById("camMadeira").addEventListener("click", () => map.flyTo({ center: [-16.9, 32.75], zoom: 9.2, duration: 700 }));
+
+    document.getElementById("timeSlider").addEventListener("input", (e) => {
+      STATE.dayIdx = Number(e.target.value);
+      updateHeaderAndTimeline();
+      updateMapSource();
+    });
+
+    document.getElementById("btnToday").addEventListener("click", () => {
+      if (!STATE.overview) return;
+      STATE.dayIdx = STATE.overview.today_win_idx;
+      document.getElementById("timeSlider").value = STATE.dayIdx;
+      updateHeaderAndTimeline();
+      updateMapSource();
+    });
+
+    document.getElementById("btnPlay").addEventListener("click", (e) => {
+      if (STATE.playing) {
+        STATE.playing = false;
+        clearInterval(STATE.playTimer);
+        e.target.textContent = "Play";
+      } else {
+        STATE.playing = true;
+        e.target.textContent = "Pausa";
+        STATE.playTimer = setInterval(() => {
+          if (!STATE.overview) return;
+          STATE.dayIdx = (STATE.dayIdx + 1) % STATE.overview.win_dates.length;
+          document.getElementById("timeSlider").value = STATE.dayIdx;
+          updateHeaderAndTimeline();
+          updateMapSource();
+        }, 320);
+      }
+    });
+
+    document.getElementById("btnSync").addEventListener("click", async (e) => {
+      const btn = e.target;
+      btn.disabled = true;
+      btn.textContent = "A sincronizar...";
+      try {
+        await fetch("/api/sync", { method: "POST" });
+        await bootstrap();
+        if (STATE.selectedRegion) {
+          await openRegionDossier(STATE.selectedRegion.level, STATE.selectedRegion.id);
+        }
+      } finally {
+        btn.disabled = false;
+        btn.textContent = "Sincronizar";
+      }
+    });
+
+    document.getElementById("btnCloseModal").addEventListener("click", () => {
+      document.getElementById("comunicadoModal").classList.remove("open");
+    });
+    document.getElementById("btnCopyComunicado").addEventListener("click", async () => {
+      const txt = document.getElementById("comunicadoText").value;
+      await navigator.clipboard.writeText(txt);
+      const btn = document.getElementById("btnCopyComunicado");
+      btn.textContent = "Copiado!";
+      setTimeout(() => (btn.textContent = "Copiar Texto"), 1500);
+    });
+
+    bootstrap();
+  </script>
+</body>
+</html>
