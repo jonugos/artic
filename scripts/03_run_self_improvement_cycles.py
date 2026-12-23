@@ -1,4 +1,4 @@
-"""Step 3: Execute 5-cycle autonomous multi-family Champion-Challenger ablation benchmark (ARTIC v3.0)."""
+"""Step 3: Execute 5-cycle autonomous multi-family Champion-Challenger ablation benchmark (ARTIC v3.1)."""
 
 import json
 import sys
@@ -18,7 +18,7 @@ def main() -> None:
         conn.commit()
         cycles = [
             {
-                "cycle_label": "cycle_1_v21_reference_dlnm",
+                "cycle_label": "cycle_1_v21_single_winter_cv_ref",
                 "ridge_lambda": 12.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -27,27 +27,29 @@ def main() -> None:
                 "use_v3_calendar": False,
                 "use_smooth_splines": False,
                 "use_multihazard_v3": False,
-                "tune_link_and_null_cv": False,
+                "cv_mode": "single_winter",
+                "enable_eb_pooling": False,
                 "enable_hybrid_lgbm": False,
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_2_spline_3harmonic_holiday",
-                "ridge_lambda": 12.0,
+                "cycle_label": "cycle_2_rolling_4winter_cv",
+                "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
                 "include_dow": True,
                 "tune_ar_cv": True,
-                "use_v3_calendar": True,
-                "use_smooth_splines": True,
+                "use_v3_calendar": False,
+                "use_smooth_splines": False,
                 "use_multihazard_v3": False,
-                "tune_link_and_null_cv": False,
+                "cv_mode": "rolling_4winter",
+                "enable_eb_pooling": False,
                 "enable_hybrid_lgbm": False,
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_3_multihazard_aq_ed247_erviss",
-                "ridge_lambda": 12.0,
+                "cycle_label": "cycle_3_splines_thresholded_multihazard",
+                "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
                 "include_dow": True,
@@ -55,13 +57,14 @@ def main() -> None:
                 "use_v3_calendar": True,
                 "use_smooth_splines": True,
                 "use_multihazard_v3": True,
-                "tune_link_and_null_cv": False,
+                "cv_mode": "rolling_4winter",
+                "enable_eb_pooling": False,
                 "enable_hybrid_lgbm": False,
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_4_loglink_ar_nullgate_cv",
-                "ridge_lambda": 12.0,
+                "cycle_label": "cycle_4_hierarchical_eb_pooling",
+                "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
                 "include_dow": True,
@@ -69,13 +72,14 @@ def main() -> None:
                 "use_v3_calendar": True,
                 "use_smooth_splines": True,
                 "use_multihazard_v3": True,
-                "tune_link_and_null_cv": True,
+                "cv_mode": "rolling_4winter",
+                "enable_eb_pooling": True,
                 "enable_hybrid_lgbm": False,
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_5_champion_v30_hybrid",
-                "ridge_lambda": 12.0,
+                "cycle_label": "cycle_5_champion_v31_hybrid",
+                "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
                 "include_dow": True,
@@ -83,7 +87,8 @@ def main() -> None:
                 "use_v3_calendar": True,
                 "use_smooth_splines": True,
                 "use_multihazard_v3": True,
-                "tune_link_and_null_cv": True,
+                "cv_mode": "rolling_4winter",
+                "enable_eb_pooling": True,
                 "enable_hybrid_lgbm": True,
                 "use_ipma_bias": True,
             },
@@ -101,7 +106,7 @@ def main() -> None:
             ORDER BY run_id
             """
         ).fetchall()
-        print("\n5-Cycle Self-Improvement Progression Table (ARTIC v3.0):")
+        print("\n5-Cycle Self-Improvement Progression Table (ARTIC v3.1):")
         for r in rows:
             print(dict(r))
     finally:

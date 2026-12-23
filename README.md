@@ -26,10 +26,10 @@ O **ARTIC** introduz o indice composto **`ARTIC` (`0 - 100`)**, desenvolvido esp
 5. **Portal da Transparencia do SNS (`transparencia.sns.gov.pt`)**: Atividade gripal diaria nos Cuidados de Saude Primarios (`atendimentos-nos-csp-gripe`) e serie integral 24/7 de urgencias hospitalares (`atividade-sindrome-gripal-csh`, `2016 - presente`).
 6. **ECDC ERVISS (`EU-ECDC/Respiratory_viruses_weekly_data`)**: Positividade laboratorial semanal em Portugal para Influenza, VSR (RSV) e SARS-CoV-2 (`2022 - presente`).
 
-## Motor Autonomo Champion-Challenger (v3.0)
+## Motor Autonomo Champion-Challenger (v3.1)
 
 - **Janela de Inverno:** 1 de dezembro a 31 de marco (sem datas anteriores a 1 de dezembro na linha temporal nem no historico multi-inverno).
-- **Auto-Melhoria Continua (5 Ciclos Nested-CV):** Seleciona estritamente em validacao interna cronologica (`2021 - 2023`, zero leakage no teste `2023 - 2026`) entre `DLNM Aditivo`, `DLNM Log-Poisson Multiplicativo`, `Serfling-NullGate` e `Hybrid-v3.0 (DLNM + AR + LightGBM)` com splines suaves de lag `(0, 2, 6, 13, 21)`, 3a harmonica + kernel de Natal/Ano Novo e 4 pilares causais (`Frio`, `Fenomenos`, `Poluicao PM2.5/NO2`, `Gripe/ED/ERVISS`).
+- **Auto-Melhoria Continua (5 Ciclos Rolling 4-Winter CV):** Seleciona estritamente em 4 invernos cronologicos pre-2023 (`2018-2019` a `2022-2023`, `414` dias OOF, zero leakage no teste `2023 - 2026`) a regularizacao ridge diferencial, calibracao causal AR, *Empirical-Bayes partial pooling* hierarquico (`EB-DLNM-v3.1`) e promocao de `LightGBM` condicionada a melhoria em pelo menos 3 de 4 invernos, com splines suaves de lag `(0, 2, 6, 13, 21)`, limiares locais `P80` (`PM2.5/NO2`) e `P60` (`ED 24/7`) e 4 pilares causais (`Frio`, `Fenomenos`, `Poluicao PM2.5/NO2`, `Gripe/ED/ERVISS`).
 - **Consulta Rapida A-Z:** Todas as listas (41 ULS/SRS, Concelhos, Estacoes IPMA e Avisos IPMA) estao organizadas por ordem alfabetica portuguesa (`A-Z`).
 
 ## Execucao Rapida

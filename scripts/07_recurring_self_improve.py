@@ -31,11 +31,11 @@ def run_once(skip_sync: bool = False) -> dict:
             sync_erviss_virology(conn)
             sync_sns_national(conn)
 
-        print("[ARTIC Recurring] Running nested-CV multi-family Champion-Challenger tournament (v3.0)...")
+        print("[ARTIC Recurring] Running nested-CV multi-family Champion-Challenger tournament (v3.1)...")
         res = run_champion_challenger_cycle(
             conn=conn,
             cycle_label="cycle_recurring_autonomous",
-            ridge_lambda=12.0,
+            ridge_lambda=45.0,
             tune_lambda_cv=True,
             recency_half_life_yr=4.5,
             include_dow=True,
@@ -43,7 +43,8 @@ def run_once(skip_sync: bool = False) -> dict:
             use_v3_calendar=True,
             use_smooth_splines=True,
             use_multihazard_v3=True,
-            tune_link_and_null_cv=True,
+            cv_mode="rolling_4winter",
+            enable_eb_pooling=True,
             enable_hybrid_lgbm=True,
             use_ipma_bias=True,
         )

@@ -66,7 +66,7 @@ def _run_full_sync_blocking() -> Dict[str, Any]:
         r_cc = run_champion_challenger_cycle(
             conn=conn,
             cycle_label="cycle_live_auto_refresh",
-            ridge_lambda=12.0,
+            ridge_lambda=45.0,
             tune_lambda_cv=True,
             recency_half_life_yr=4.5,
             include_dow=True,
@@ -74,7 +74,8 @@ def _run_full_sync_blocking() -> Dict[str, Any]:
             use_v3_calendar=True,
             use_smooth_splines=True,
             use_multihazard_v3=True,
-            tune_link_and_null_cv=True,
+            cv_mode="rolling_4winter",
+            enable_eb_pooling=True,
             enable_hybrid_lgbm=True,
             use_ipma_bias=True,
         )
@@ -480,7 +481,8 @@ def _assemble_region_dossier(state: Dict[str, Any], lvl: str, region_id: str, re
         "meta": meta,
         "champion_model": reg["champion_model"],
         "link_mode": reg.get("link_mode", "additive"),
-        "tuned_lambda": reg.get("tuned_lambda", 12.0),
+        "tuned_lambda": reg.get("tuned_lambda", 45.0),
+        "tuned_prior_weight": reg.get("tuned_prior_weight", 0.0),
         "tuned_ar_alpha": reg.get("tuned_ar_alpha", 0.0),
         "tuned_lgbm_weight": reg.get("tuned_lgbm_weight", 0.0),
         "provisional_cutoff_date": state.get("provisional_cutoff_date", ""),
