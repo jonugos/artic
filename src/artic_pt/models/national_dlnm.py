@@ -1,7 +1,10 @@
-"""National Serfling + Two-Kink Distributed-Lag Non-Linear Model & Calibrated ARTIC (0 - 100) Index.
+"""National Serfling + Multi-Hazard Distributed-Lag Non-Linear Model & Calibrated ARTIC (0 - 100) Index (v3.0).
 
 Models all 41 Portuguese Health Regions (39 Mainland ULS + SRS Acores + SESARAM Madeira),
 all 20 Districts/Autonomous Regions, and downscales risk onto all 308 CAOP 2025 Municipalities.
+Integrates 11-var biometeorology, CAMS/Open-Meteo Air Quality (PM2.5/NO2), SNS 24/7 ED (CSH) + CSP,
+ECDC ERVISS lab virology, and DGS eVM/SICO mortality with 3-harmonic/holiday calendar calibration,
+smooth log-knot lag splines, and additive vs quasi-Poisson log-link selection.
 """
 
 import json
@@ -65,11 +68,9 @@ def detect_provisional_sico_mask(dates: List[str], uls_piv: pd.DataFrame) -> Tup
     if len(obs_idx) < 20:
         return is_prov, dates[int(obs_idx[-1])] if len(obs_idx) else ""
 
-    # Always mark the latest 2 observed SICO days as provisional registration lag (D-1, D-0)
     for idx in obs_idx[-2:]:
         is_prov[int(idx)] = True
 
-    # Also check up to 5 latest observed days for anomalous right-censoring (<78% of prior 14d median)
     ref_slice = obs_idx[-19:-5] if len(obs_idx) >= 19 else obs_idx[:-2]
     med14 = float(np.nanmedian(nat_sum[ref_slice])) if len(ref_slice) else 0.0
     if med14 > 0:
@@ -199,7 +200,9 @@ def load_synoptic_weather_pivots(conn) -> Dict[str, Any]:
     df = pd.read_sql_query(
         """
         SELECT anchor, date, grid_elev_m, tmin_c, tmax_c, tapp_min_c,
-               precip_mm, wind_max_kmh, rh_max_pct, is_forecast
+               precip_mm, wind_max_kmh, rh_max_pct,
+               tmean_c, tapp_mean_c, rh_mean_pct, solar_mj, pressure_hpa, abs_humidity_gm3,
+               is_forecast
         FROM synoptic_weather_daily
         ORDER BY date, anchor
         """,
@@ -216,8 +219,40 @@ def load_synoptic_weather_pivots(conn) -> Dict[str, Any]:
     )
     is_fc = df.groupby("date")["is_forecast"].max().reindex(dates).fillna(0).to_numpy(dtype=int)
 
+    # Compute sensible fallbacks if any extended biometeorology column is partially null
+    if df["tmean_c"].isna().any():
+        df["tmean_c"] = df["tmean_c"].fillna(0.5 * (df["tmin_c"] + df["tmax_c"]))
+    if df["tapp_mean_c"].isna().any():
+        df["tapp_mean_c"] = df["tapp_mean_c"].fillna(df["tapp_min_c"] + 2.5)
+    if df["rh_mean_pct"].isna().any():
+        df["rh_mean_pct"] = df["rh_mean_pct"].fillna(df["rh_max_pct"] * 0.85)
+    if df["pressure_hpa"].isna().any():
+        df["pressure_hpa"] = df["pressure_hpa"].fillna(1013.25)
+    if df["solar_mj"].isna().any():
+        df["solar_mj"] = df["solar_mj"].fillna(10.0)
+    if df["abs_humidity_gm3"].isna().any():
+        tc = df["tmean_c"].to_numpy(dtype=float)
+        rh_m = np.clip(df["rh_mean_pct"].to_numpy(dtype=float), 5.0, 100.0)
+        es = 6.112 * np.exp((17.67 * tc) / np.maximum(tc + 243.5, 1.0))
+        ah_calc = (es * rh_m * 2.1674) / np.maximum(273.15 + tc, 100.0)
+        df["abs_humidity_gm3"] = df["abs_humidity_gm3"].fillna(pd.Series(ah_calc, index=df.index))
+
+    all_cols = [
+        "tmin_c",
+        "tmax_c",
+        "tapp_min_c",
+        "precip_mm",
+        "wind_max_kmh",
+        "rh_max_pct",
+        "tmean_c",
+        "tapp_mean_c",
+        "rh_mean_pct",
+        "solar_mj",
+        "pressure_hpa",
+        "abs_humidity_gm3",
+    ]
     mats = {}
-    for col in ["tmin_c", "tmax_c", "tapp_min_c", "precip_mm", "wind_max_kmh", "rh_max_pct"]:
+    for col in all_cols:
         piv = df.pivot(index="date", columns="anchor", values=col).reindex(index=dates, columns=anchors)
         piv = piv.interpolate(limit_direction="both").bfill().ffill().fillna(0.0)
         mats[col] = np.nan_to_num(piv.to_numpy(dtype=float), nan=0.0, posinf=0.0, neginf=0.0)
@@ -230,6 +265,85 @@ def load_synoptic_weather_pivots(conn) -> Dict[str, Any]:
         "anchor_elevs": anchor_elevs,
         "is_forecast": is_fc,
         "mats": mats,
+    }
+
+
+def load_air_quality_pivots(conn, dates: List[str]) -> Optional[Dict[str, Any]]:
+    """Load CAMS/Open-Meteo daily PM2.5 and NO2 across 9 airshed anchors with AR(1)-damped forecast tail."""
+    try:
+        df = pd.read_sql_query(
+            """
+            SELECT anchor, date, pm25_mean, pm25_max, pm10_mean, no2_mean, o3_max
+            FROM air_quality_daily
+            ORDER BY date, anchor
+            """,
+            conn,
+        )
+    except Exception:
+        return None
+    if df.empty:
+        return None
+
+    anchors = sorted([a for a in df["anchor"].unique().tolist() if a in SYNOPTIC_ANCHORS])
+    if not anchors:
+        return None
+    anchor_coords = np.array([SYNOPTIC_ANCHORS[a] for a in anchors], dtype=float)
+    n = len(dates)
+    idx = pd.Index(dates, name="date")
+
+    mats = {}
+    for col in ["pm25_mean", "no2_mean", "pm10_mean"]:
+        piv = df.pivot(index="date", columns="anchor", values=col).reindex(index=idx, columns=anchors)
+        arr = np.zeros((n, len(anchors)), dtype=float)
+        for j, anc in enumerate(anchors):
+            s = piv[anc]
+            med_val = float(s.median()) if s.notna().any() else 0.0
+            s_interp = s.interpolate(limit=7).bfill()
+            vals = s_interp.to_numpy(dtype=float)
+            # AR(1) damp forward beyond last observed/forecast AQ day (+5d .. +14d) toward anchor median
+            valid_idx = np.where(~np.isnan(vals))[0]
+            if len(valid_idx):
+                last_i = int(valid_idx[-1])
+                last_v = float(vals[last_i])
+                for t in range(last_i + 1, n):
+                    lead = t - last_i
+                    vals[t] = med_val + (last_v - med_val) * (0.80 ** lead)
+            vals = np.nan_to_num(vals, nan=med_val, posinf=med_val, neginf=0.0)
+            arr[:, j] = np.maximum(0.0, vals)
+        mats[col] = arr
+
+    return {
+        "anchors": anchors,
+        "anchor_lats": anchor_coords[:, 0],
+        "anchor_lons": anchor_coords[:, 1],
+        "mats": mats,
+    }
+
+
+def downscale_air_quality(
+    lat: float,
+    lon: float,
+    aq_pivots: Optional[Dict[str, Any]],
+    n_dates: int,
+) -> Dict[str, np.ndarray]:
+    if aq_pivots is None:
+        return {
+            "pm25_mean": np.zeros(n_dates, dtype=float),
+            "no2_mean": np.zeros(n_dates, dtype=float),
+            "pm10_mean": np.zeros(n_dates, dtype=float),
+        }
+    d_km = _haversine_km(lat, lon, aq_pivots["anchor_lats"], aq_pivots["anchor_lons"])
+    w = np.exp(-0.5 * (d_km / 95.0) ** 2)
+    if float(w.sum()) < 1e-9:
+        w = np.zeros_like(d_km)
+        w[int(np.argmin(d_km))] = 1.0
+    else:
+        w = w / w.sum()
+    mats = aq_pivots["mats"]
+    return {
+        "pm25_mean": np.maximum(0.0, mats["pm25_mean"] @ w),
+        "no2_mean": np.maximum(0.0, mats["no2_mean"] @ w),
+        "pm10_mean": np.maximum(0.0, mats["pm10_mean"] @ w),
     }
 
 
@@ -275,6 +389,7 @@ def downscale_point_weather(
     elev_m: float,
     weather_pivots: Dict[str, Any],
     bias_c: float = 0.0,
+    aq_pivots: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, np.ndarray]:
     d_km = _haversine_km(lat, lon, weather_pivots["anchor_lats"], weather_pivots["anchor_lons"])
     sigma_km = 70.0
@@ -291,42 +406,107 @@ def downscale_point_weather(
     mats = weather_pivots["mats"]
     tmin = mats["tmin_c"] @ w + lapse_delta + bias_c
     tmax = mats["tmax_c"] @ w + lapse_delta + 0.5 * bias_c
+    tmean = mats["tmean_c"] @ w + lapse_delta + 0.75 * bias_c
     tapp_min = mats["tapp_min_c"] @ w + lapse_delta + bias_c
     precip = np.maximum(0.0, mats["precip_mm"] @ w)
     wind = np.maximum(0.0, mats["wind_max_kmh"] @ w)
     rh = np.clip(mats["rh_max_pct"] @ w, 10.0, 100.0)
+    solar_mj = np.maximum(0.0, mats["solar_mj"] @ w)
+    pressure_hpa = mats["pressure_hpa"] @ w
+    abs_hum = np.maximum(0.5, mats["abs_humidity_gm3"] @ w)
     phenom = classify_phenomenon(tmin, tmax, tapp_min, precip, wind, rh, elev_m)
+
+    aq = downscale_air_quality(lat, lon, aq_pivots, len(tmin))
 
     return {
         "tmin_c": tmin,
         "tmax_c": tmax,
+        "tmean_c": tmean,
         "tapp_min_c": tapp_min,
         "precip_mm": precip,
         "wind_max_kmh": wind,
         "rh_max_pct": rh,
+        "solar_mj": solar_mj,
+        "pressure_hpa": pressure_hpa,
+        "abs_humidity_gm3": abs_hum,
         "phenom_code": phenom,
+        "pm25_mean": aq["pm25_mean"],
+        "no2_mean": aq["no2_mean"],
+        "pm10_mean": aq["pm10_mean"],
     }
 
 
-def load_regional_flu_series(conn, dates: List[str]) -> Dict[str, np.ndarray]:
-    df = pd.read_sql_query(
-        "SELECT region, date, ili_equiv_index, ed_resp_pct FROM sns_flu_regional_daily ORDER BY date",
-        conn,
-    )
+def _ar1_damp_tail(series: pd.Series, phi: float = 0.92, clip_max: float = 400.0) -> np.ndarray:
+    """Interpolate interior gaps (<=14d) and smoothly AR(1)-damp forecast tail instead of flat ffill."""
+    s = series.interpolate(limit=14)
+    vals = s.to_numpy(dtype=float)
+    valid_idx = np.where(~np.isnan(vals))[0]
+    if len(valid_idx):
+        last_i = int(valid_idx[-1])
+        last_v = float(vals[last_i])
+        for t in range(last_i + 1, len(vals)):
+            vals[t] = last_v * (phi ** (t - last_i))
+    vals = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
+    vals = pd.Series(vals).rolling(7, min_periods=1).mean().to_numpy(dtype=float)
+    return np.clip(vals, 0.0, clip_max)
+
+
+def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[str, np.ndarray]]:
+    """Load SNS CSP ILI, 24/7 Hospital ED (CSH) respiratory %, ED wait time, and ECDC ERVISS virology."""
     n = len(dates)
     idx = pd.Index(dates, name="date")
-    out: Dict[str, np.ndarray] = {}
+    dt = pd.to_datetime(dates)
+    iso = dt.isocalendar()
+    yw_keys = [f"{int(y)}-W{int(w):02d}" for y, w in zip(iso["year"], iso["week"])]
+
+    # ECDC ERVISS weekly Portugal virology mapped to daily dates
+    erviss_arr = np.zeros(n, dtype=float)
+    try:
+        ev_df = pd.read_sql_query(
+            "SELECT year_week, composite_viral_pct FROM virology_national_weekly ORDER BY year_week",
+            conn,
+        )
+        if not ev_df.empty:
+            ev_map = dict(zip(ev_df["year_week"], ev_df["composite_viral_pct"]))
+            raw_ev = pd.Series([ev_map.get(k, np.nan) for k in yw_keys], index=idx)
+            erviss_arr = _ar1_damp_tail(raw_ev, phi=0.95, clip_max=100.0)
+    except Exception:
+        pass
+
+    df = pd.read_sql_query(
+        "SELECT region, date, ili_equiv_index, ed_resp_pct, ed_wait_min FROM sns_flu_regional_daily ORDER BY date",
+        conn,
+    )
+    out: Dict[str, Dict[str, np.ndarray]] = {}
+    regions = ["Norte", "Centro", "LVT", "Alentejo", "Algarve", "Nacional"]
     if df.empty:
-        for reg in ["Norte", "Centro", "LVT", "Alentejo", "Algarve", "Nacional"]:
-            out[reg] = np.zeros(n, dtype=float)
+        for reg in regions:
+            out[reg] = {
+                "ili": np.zeros(n, dtype=float),
+                "ed_resp_pct": np.zeros(n, dtype=float),
+                "ed_wait_min": np.zeros(n, dtype=float),
+                "erviss_comp": erviss_arr.copy(),
+            }
         return out
 
-    for reg in ["Norte", "Centro", "LVT", "Alentejo", "Algarve", "Nacional"]:
-        sub = df[df["region"] == reg].set_index("date")["ili_equiv_index"]
-        s = sub.reindex(idx).interpolate(limit=14).ffill(limit=21).fillna(0.0)
-        s_smooth = s.rolling(7, min_periods=1).mean()
-        out[reg] = np.clip(s_smooth.to_numpy(dtype=float), 0.0, 400.0)
+    for reg in regions:
+        sub = df[df["region"] == reg].set_index("date")
+        ili = _ar1_damp_tail(sub["ili_equiv_index"].reindex(idx), phi=0.92, clip_max=400.0) if "ili_equiv_index" in sub else np.zeros(n)
+        ed_r = _ar1_damp_tail(sub["ed_resp_pct"].reindex(idx), phi=0.93, clip_max=80.0) if "ed_resp_pct" in sub else np.zeros(n)
+        ed_w = _ar1_damp_tail(sub["ed_wait_min"].reindex(idx), phi=0.90, clip_max=600.0) if "ed_wait_min" in sub else np.zeros(n)
+        out[reg] = {
+            "ili": ili,
+            "ed_resp_pct": ed_r,
+            "ed_wait_min": ed_w,
+            "erviss_comp": erviss_arr.copy(),
+        }
     return out
+
+
+def load_regional_flu_series(conn, dates: List[str]) -> Dict[str, np.ndarray]:
+    """Backward-compatible helper returning regional ILI series."""
+    resp = load_regional_respiratory_series(conn, dates)
+    return {reg: d["ili"] for reg, d in resp.items()}
 
 
 def _harmonic_design(date_dt: pd.DatetimeIndex) -> Tuple[np.ndarray, np.ndarray]:
@@ -336,6 +516,18 @@ def _harmonic_design(date_dt: pd.DatetimeIndex) -> Tuple[np.ndarray, np.ndarray]
     w2 = 4.0 * np.pi * doy / 365.25
     H = np.column_stack([np.ones(len(doy)), t_yr, np.sin(w1), np.cos(w1), np.sin(w2), np.cos(w2)])
     return H, t_yr
+
+
+def _v3_calendar_basis(date_dt: pd.DatetimeIndex) -> np.ndarray:
+    """3rd seasonal harmonic + periodic year-end holiday surge kernels (Dec 24 - Jan 15)."""
+    doy = date_dt.dayofyear.to_numpy(dtype=float)
+    w3 = 6.0 * np.pi * doy / 365.25
+    # Periodic distance to Jan 1 (doy=1) and Jan 10 (doy=10)
+    dist_ny = ((doy - 1.0 + 182.625) % 365.25) - 182.625
+    dist_post_ny = ((doy - 10.0 + 182.625) % 365.25) - 182.625
+    hol_peak1 = np.exp(-0.5 * (dist_ny / 5.0) ** 2)
+    hol_peak2 = np.exp(-0.5 * (dist_post_ny / 7.5) ** 2)
+    return np.column_stack([np.sin(w3), np.cos(w3), hol_peak1, hol_peak2])
 
 
 def _build_lag_block(x: np.ndarray, lag_start: int, lag_end: int) -> np.ndarray:
@@ -351,43 +543,107 @@ def _build_lag_block(x: np.ndarray, lag_start: int, lag_end: int) -> np.ndarray:
     return acc / float(cnt)
 
 
+def _build_tent_lag_basis(x: np.ndarray, knots: Tuple[int, ...] = (0, 2, 6, 13, 21)) -> List[np.ndarray]:
+    """Smooth piecewise-linear (tent) distributed-lag basis functions over lags 0..max(knots)."""
+    n = len(x)
+    max_lag = int(knots[-1])
+    k_arr = np.array(knots, dtype=float)
+    m = len(knots)
+    # Precompute lag matrix weights (m x (max_lag + 1))
+    W = np.zeros((m, max_lag + 1), dtype=float)
+    for lag in range(max_lag + 1):
+        for j in range(m):
+            if lag == knots[j]:
+                W[j, lag] = 1.0
+            elif j > 0 and knots[j - 1] < lag < knots[j]:
+                W[j, lag] = (lag - knots[j - 1]) / float(knots[j] - knots[j - 1])
+            elif j < m - 1 and knots[j] < lag < knots[j + 1]:
+                W[j, lag] = (knots[j + 1] - lag) / float(knots[j + 1] - knots[j])
+    # Normalize each tent so scale matches average exposure per day
+    row_sums = np.maximum(W.sum(axis=1, keepdims=True), 1.0)
+    W = W / row_sums
+
+    out: List[np.ndarray] = []
+    for j in range(m):
+        acc = np.zeros(n, dtype=float)
+        for lag in range(max_lag + 1):
+            w_jl = W[j, lag]
+            if w_jl <= 0.0:
+                continue
+            if lag == 0:
+                acc += w_jl * x
+            else:
+                acc[lag:] += w_jl * x[:-lag]
+                acc[:lag] += w_jl * x[0]
+        out.append(acc)
+    return out
+
+
 def build_dlnm_design_matrix(
     w: Dict[str, np.ndarray],
     flu: np.ndarray,
     p25_cold: float,
     p08_cold: float,
     p25_tmax: Optional[float] = None,
+    p25_tmean: Optional[float] = None,
+    resp_extra: Optional[Dict[str, np.ndarray]] = None,
+    use_smooth_splines: bool = True,
+    use_multihazard_v3: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, List[int]]]:
     tmin = w["tmin_c"]
     tmax = w["tmax_c"]
+    tmean = w.get("tmean_c", 0.5 * (tmin + tmax))
     tapp = w["tapp_min_c"]
     precip = w["precip_mm"]
 
     cold_mild = np.maximum(0.0, p25_cold - tmin)
     cold_severe = np.maximum(0.0, p08_cold - tmin)
     p25_tmax_eff = p25_tmax if p25_tmax is not None else (p25_cold + 7.5)
+    p25_tmean_eff = p25_tmean if p25_tmean is not None else (p25_cold + 3.8)
     day_cold = np.maximum(0.0, p25_tmax_eff - tmax)
+    hdd_excess = np.maximum(0.0, p25_tmean_eff - tmean)
 
     tmin_prior7 = _build_lag_block(tmin, 2, 8)
     cold_shock = np.maximum(0.0, (tmin_prior7 - tmin) - 2.5) * (tmin < (p25_cold + 2.0))
     wc_excess = np.maximum(0.0, (tmin - tapp) - 1.5) * (tmin < (p25_cold + 2.5))
     wet_cold = (precip >= 3.0).astype(float) * np.maximum(0.0, (p25_cold + 2.0) - tmin)
     flu_norm = np.maximum(0.0, flu) / 25.0
-    cold_flu_synergy = (_build_lag_block(cold_mild, 0, 7) * _build_lag_block(flu_norm, 0, 7)) / 3.0
 
-    lag_windows = [(0, 2), (3, 7), (8, 14), (15, 21)]
-    cols = []
-    groups = {"cold": [], "phenomena": [], "flu": []}
+    ed_resp = resp_extra.get("ed_resp_pct") if resp_extra else None
+    erviss_c = resp_extra.get("erviss_comp") if resp_extra else None
+    ed_norm = np.maximum(0.0, ed_resp) / 10.0 if ed_resp is not None else np.zeros_like(flu_norm)
+    erviss_norm = np.maximum(0.0, erviss_c) / 15.0 if erviss_c is not None else np.zeros_like(flu_norm)
 
-    for ls, le in lag_windows:
-        groups["cold"].append(len(cols))
-        cols.append(_build_lag_block(cold_mild, ls, le))
-    for ls, le in lag_windows:
-        groups["cold"].append(len(cols))
-        cols.append(_build_lag_block(cold_severe, ls, le))
+    flu_signal = np.maximum(flu_norm, ed_norm) if use_multihazard_v3 else flu_norm
+    cold_flu_synergy = (_build_lag_block(cold_mild, 0, 7) * _build_lag_block(flu_signal, 0, 7)) / 3.0
+
+    cols: List[np.ndarray] = []
+    groups: Dict[str, List[int]] = {"cold": [], "phenomena": [], "air_quality": [], "flu": []}
+
+    # 1. Cold exposure distributed lags
+    if use_smooth_splines:
+        for b in _build_tent_lag_basis(cold_mild, (0, 2, 6, 13, 21)):
+            groups["cold"].append(len(cols))
+            cols.append(b)
+        for b in _build_tent_lag_basis(cold_severe, (0, 2, 6, 13, 21)):
+            groups["cold"].append(len(cols))
+            cols.append(b)
+        for b in _build_tent_lag_basis(hdd_excess, (0, 4, 12)):
+            groups["cold"].append(len(cols))
+            cols.append(b)
+    else:
+        for ls, le in [(0, 2), (3, 7), (8, 14), (15, 21)]:
+            groups["cold"].append(len(cols))
+            cols.append(_build_lag_block(cold_mild, ls, le))
+        for ls, le in [(0, 2), (3, 7), (8, 14), (15, 21)]:
+            groups["cold"].append(len(cols))
+            cols.append(_build_lag_block(cold_severe, ls, le))
+
     for ls, le in [(0, 3), (4, 10)]:
         groups["cold"].append(len(cols))
         cols.append(_build_lag_block(day_cold, ls, le))
+
+    # 2. Meteorological phenomena & extended biometeorology
     for ls, le in [(0, 2), (3, 7), (8, 14)]:
         groups["phenomena"].append(len(cols))
         cols.append(_build_lag_block(wc_excess, ls, le))
@@ -397,9 +653,45 @@ def build_dlnm_design_matrix(
     for ls, le in [(0, 2), (3, 6)]:
         groups["phenomena"].append(len(cols))
         cols.append(_build_lag_block(cold_shock, ls, le))
+
+    if use_multihazard_v3:
+        solar_mj = w.get("solar_mj", np.full_like(tmin, 10.0))
+        abs_hum = w.get("abs_humidity_gm3", np.full_like(tmin, 8.0))
+        low_solar_cold = np.maximum(0.0, 6.5 - solar_mj) * (tmin < (p25_cold + 2.0)) / 3.0
+        dry_cold_air = np.maximum(0.0, 6.0 - abs_hum) * (tmin < (p25_cold + 2.0)) / 2.0
+        for ls, le in [(0, 3), (4, 10)]:
+            groups["phenomena"].append(len(cols))
+            cols.append(_build_lag_block(low_solar_cold, ls, le))
+        for ls, le in [(0, 4), (5, 12)]:
+            groups["phenomena"].append(len(cols))
+            cols.append(_build_lag_block(dry_cold_air, ls, le))
+
+        # 3. Air Quality (CAMS PM2.5 / NO2 WHO 24h thresholds)
+        pm25 = w.get("pm25_mean", np.zeros_like(tmin))
+        no2 = w.get("no2_mean", np.zeros_like(tmin))
+        pm25_exc = np.maximum(0.0, pm25 - 15.0) / 10.0
+        no2_exc = np.maximum(0.0, no2 - 25.0) / 15.0
+        pm25_cold = pm25_exc * (tmin < (p25_cold + 2.0)).astype(float)
+        for ls, le in [(0, 2), (3, 6), (7, 12)]:
+            groups["air_quality"].append(len(cols))
+            cols.append(_build_lag_block(pm25_exc, ls, le))
+        for ls, le in [(0, 2), (3, 6)]:
+            groups["air_quality"].append(len(cols))
+            cols.append(_build_lag_block(no2_exc, ls, le))
+        groups["air_quality"].append(len(cols))
+        cols.append(_build_lag_block(pm25_cold, 0, 5))
+
+    # 4. Respiratory / Virological circulation (CSP ILI + 24/7 Hospital ED + ECDC ERVISS)
     for ls, le in [(0, 6), (7, 14)]:
         groups["flu"].append(len(cols))
         cols.append(_build_lag_block(flu_norm, ls, le))
+    if use_multihazard_v3:
+        for ls, le in [(0, 5), (6, 12)]:
+            groups["flu"].append(len(cols))
+            cols.append(_build_lag_block(ed_norm, ls, le))
+        for ls, le in [(0, 7), (8, 14)]:
+            groups["flu"].append(len(cols))
+            cols.append(_build_lag_block(erviss_norm, ls, le))
     groups["flu"].append(len(cols))
     cols.append(cold_flu_synergy)
 
@@ -430,7 +722,6 @@ def _compute_causal_ar_offset(
             win = raw_res[lo : hi + 1]
             valid = win[~np.isnan(win)]
             if len(valid) >= 3:
-                # Exponential recency weights within the 8-day consolidated window
                 w = np.power(0.85, np.arange(len(valid) - 1, -1, -1))
                 state = float(np.dot(valid, w) / w.sum())
                 offsets[t] = ar_alpha * state
@@ -457,8 +748,14 @@ def fit_serfling_and_dlnm(
     ar_alpha: float = 0.0,
     ar_decay: float = 0.82,
     elderly_pct: float = 23.0,
+    resp_extra: Optional[Dict[str, np.ndarray]] = None,
+    use_v3_calendar: bool = True,
+    use_smooth_splines: bool = True,
+    use_multihazard_v3: bool = True,
+    link_mode: str = "additive",
+    null_model: bool = False,
 ) -> Dict[str, Any]:
-    """Fit recency-weighted Serfling baseline + Two-Kink DLNM + optional causal AR + calibrated ARTIC."""
+    """Fit recency-weighted Serfling baseline + v3.0 Multi-Hazard DLNM + optional causal AR + calibrated ARTIC."""
     dt = pd.to_datetime(dates)
     n = len(dates)
     prov = provisional_mask if provisional_mask is not None else np.zeros(n, dtype=bool)
@@ -478,7 +775,6 @@ def fit_serfling_and_dlnm(
     if int(base_mask.sum()) < 90:
         base_mask = cons_obs
 
-    # Exponential recency weights to track 2017 -> 2026 demographic drift
     max_t = float(np.max(t_yr[base_mask])) if np.any(base_mask) else float(np.max(t_yr))
     if recency_half_life_yr is not None and recency_half_life_yr > 0:
         sw_all = np.power(0.5, np.maximum(0.0, max_t - t_yr) / float(recency_half_life_yr))
@@ -519,37 +815,108 @@ def fit_serfling_and_dlnm(
         dow_means -= float(np.mean(dow_means))
         dow_adj = 0.65 * dow_means[dow]
 
+    # v3.0 Calendar refinement: 3rd harmonic + Dec 24 - Jan 15 holiday surge kernel (regularized WLS on tr_eff)
+    hol_adj = np.zeros(n, dtype=float)
+    if use_v3_calendar and int(base_mask.sum()) >= 180:
+        C_mat = _v3_calendar_basis(dt)
+        sw_c = np.sqrt(sw_all[base_mask])
+        C_tr = C_mat[base_mask] * sw_c[:, None]
+        y_c = (deaths[base_mask] - baseline[base_mask] - dow_adj[base_mask]) * sw_c
+        # Ridge penalty keeps small ULS stable while capturing strong holiday surge in larger ULS
+        lam_cal = 12.0
+        gram = C_tr.T @ C_tr + lam_cal * np.eye(C_mat.shape[1])
+        rhs = C_tr.T @ y_c
+        try:
+            beta_c = np.linalg.solve(gram, rhs)
+            # Holiday kernels (cols 2, 3) are non-negative (prevent artifactual negative dips)
+            beta_c[2] = max(0.0, float(beta_c[2]))
+            beta_c[3] = max(0.0, float(beta_c[3]))
+            hol_adj = C_mat @ beta_c
+        except Exception:
+            hol_adj = np.zeros(n, dtype=float)
+
+    calendar_adj = dow_adj + hol_adj
+    baseline_cal = np.maximum(0.2, baseline + calendar_adj)
+
     hist_mask = tr_eff if int(tr_eff.sum()) > 120 else np.ones(n, dtype=bool)
     p25_cold = float(np.percentile(w["tmin_c"][hist_mask], 25))
     p08_cold = float(np.percentile(w["tmin_c"][hist_mask], 8))
     p25_tmax = float(np.percentile(w["tmax_c"][hist_mask], 25))
+    tmean_arr = w.get("tmean_c", 0.5 * (w["tmin_c"] + w["tmax_c"]))
+    p25_tmean = float(np.percentile(tmean_arr[hist_mask], 25))
     if p08_cold >= p25_cold - 0.5:
         p08_cold = p25_cold - 1.5
 
-    X, groups = build_dlnm_design_matrix(w, flu, p25_cold, p08_cold, p25_tmax=p25_tmax)
+    X, groups = build_dlnm_design_matrix(
+        w,
+        flu,
+        p25_cold,
+        p08_cold,
+        p25_tmax=p25_tmax,
+        p25_tmean=p25_tmean,
+        resp_extra=resp_extra,
+        use_smooth_splines=use_smooth_splines,
+        use_multihazard_v3=use_multihazard_v3,
+    )
+    p = X.shape[1]
 
-    fit_mask = tr_eff & not_covid & ((months >= 10) | (months <= 4))
-    if int(fit_mask.sum()) < 60:
-        fit_mask = tr_eff & not_covid
+    if null_model:
+        coef = np.zeros(p, dtype=float)
+        excess_cold = np.zeros(n, dtype=float)
+        excess_phen = np.zeros(n, dtype=float)
+        excess_aq = np.zeros(n, dtype=float)
+        excess_flu = np.zeros(n, dtype=float)
+        pred_base_dlnm = baseline_cal.copy()
+    else:
+        fit_mask = tr_eff & not_covid & ((months >= 10) | (months <= 4))
+        if int(fit_mask.sum()) < 60:
+            fit_mask = tr_eff & not_covid
 
-    X_tr = np.nan_to_num(X[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
-    y_tr = np.nan_to_num(deaths[fit_mask] - baseline[fit_mask] - dow_adj[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
-    sw_fit = np.sqrt(sw_all[fit_mask])
-    col_scale = np.maximum(np.std(X_tr, axis=0), 1e-4)
-    X_std = np.nan_to_num((X_tr / col_scale) * sw_fit[:, None], nan=0.0, posinf=0.0, neginf=0.0)
-    y_std = y_tr * sw_fit
-    p = X_std.shape[1]
-    X_aug = np.vstack([X_std, math.sqrt(ridge_lambda) * np.eye(p)])
-    y_aug = np.concatenate([y_std, np.zeros(p)])
-    coef_std, _ = nnls(X_aug, y_aug)
-    coef = coef_std / col_scale
+        X_tr = np.nan_to_num(X[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
+        col_scale = np.maximum(np.std(X_tr, axis=0), 1e-4)
+        X_clean = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
-    X_clean = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
-    excess_cold = X_clean[:, groups["cold"]] @ coef[groups["cold"]]
-    excess_phen = X_clean[:, groups["phenomena"]] @ coef[groups["phenomena"]]
-    excess_flu = X_clean[:, groups["flu"]] @ coef[groups["flu"]]
-    pred_excess_dlnm = excess_cold + excess_phen + excess_flu
-    pred_base_dlnm = np.maximum(0.1, baseline + dow_adj + pred_excess_dlnm)
+        if link_mode == "log_poisson":
+            # Multiplicative Quasi-Poisson log-link: log((y + 0.5) / (mu_cal + 0.5)) = X * beta, beta >= 0
+            mu_tr = np.maximum(0.5, baseline_cal[fit_mask])
+            y_log_tr = np.log(np.maximum(0.5, deaths[fit_mask] + 0.5) / (mu_tr + 0.5))
+            # Variance weighting proportional to mu_tr * recency_weight
+            w_pois = np.sqrt(sw_all[fit_mask] * (mu_tr / max(float(np.mean(mu_tr)), 1.0)))
+            X_std = np.nan_to_num((X_tr / col_scale) * w_pois[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+            y_std = np.nan_to_num(y_log_tr * w_pois, nan=0.0, posinf=0.0, neginf=0.0)
+            X_aug = np.vstack([X_std, math.sqrt(ridge_lambda) * np.eye(p)])
+            y_aug = np.concatenate([y_std, np.zeros(p)])
+            coef_std, _ = nnls(X_aug, y_aug)
+            coef = coef_std / col_scale
+
+            eta_cold = X_clean[:, groups["cold"]] @ coef[groups["cold"]] if groups["cold"] else np.zeros(n)
+            eta_phen = X_clean[:, groups["phenomena"]] @ coef[groups["phenomena"]] if groups["phenomena"] else np.zeros(n)
+            eta_aq = X_clean[:, groups["air_quality"]] @ coef[groups["air_quality"]] if groups["air_quality"] else np.zeros(n)
+            eta_flu = X_clean[:, groups["flu"]] @ coef[groups["flu"]] if groups["flu"] else np.zeros(n)
+            eta_tot = np.clip(eta_cold + eta_phen + eta_aq + eta_flu, 0.0, 1.35)
+            pred_base_dlnm = np.maximum(0.1, baseline_cal * np.exp(eta_tot))
+            pred_excess_dlnm = np.maximum(0.0, pred_base_dlnm - baseline_cal)
+            denom = np.maximum(eta_cold + eta_phen + eta_aq + eta_flu, 1e-9)
+            excess_cold = pred_excess_dlnm * (eta_cold / denom)
+            excess_phen = pred_excess_dlnm * (eta_phen / denom)
+            excess_aq = pred_excess_dlnm * (eta_aq / denom)
+            excess_flu = pred_excess_dlnm * (eta_flu / denom)
+        else:
+            y_tr = np.nan_to_num(deaths[fit_mask] - baseline_cal[fit_mask], nan=0.0, posinf=0.0, neginf=0.0)
+            sw_fit = np.sqrt(sw_all[fit_mask])
+            X_std = np.nan_to_num((X_tr / col_scale) * sw_fit[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+            y_std = y_tr * sw_fit
+            X_aug = np.vstack([X_std, math.sqrt(ridge_lambda) * np.eye(p)])
+            y_aug = np.concatenate([y_std, np.zeros(p)])
+            coef_std, _ = nnls(X_aug, y_aug)
+            coef = coef_std / col_scale
+
+            excess_cold = X_clean[:, groups["cold"]] @ coef[groups["cold"]] if groups["cold"] else np.zeros(n)
+            excess_phen = X_clean[:, groups["phenomena"]] @ coef[groups["phenomena"]] if groups["phenomena"] else np.zeros(n)
+            excess_aq = X_clean[:, groups["air_quality"]] @ coef[groups["air_quality"]] if groups["air_quality"] else np.zeros(n)
+            excess_flu = X_clean[:, groups["flu"]] @ coef[groups["flu"]] if groups["flu"] else np.zeros(n)
+            pred_excess_dlnm = excess_cold + excess_phen + excess_aq + excess_flu
+            pred_base_dlnm = np.maximum(0.1, baseline_cal + pred_excess_dlnm)
 
     ar_offset = _compute_causal_ar_offset(deaths, pred_base_dlnm, cons_obs & not_covid, ar_alpha=ar_alpha, ar_decay=ar_decay)
     pred_deaths = np.maximum(0.1, pred_base_dlnm + ar_offset)
@@ -578,6 +945,7 @@ def fit_serfling_and_dlnm(
         "p08_cold": round(p08_cold, 2),
         "sigma_r": round(sigma_r, 3),
         "artic_knots": list(knots),
+        "link_mode": "null_gate" if null_model else link_mode,
         "baseline": baseline,
         "pred_deaths": pred_deaths,
         "pred_lo": pred_lo,
@@ -585,6 +953,7 @@ def fit_serfling_and_dlnm(
         "pred_excess": pred_excess,
         "excess_cold": excess_cold,
         "excess_phen": excess_phen,
+        "excess_aq": excess_aq,
         "excess_flu": excess_flu,
         "artic": artic,
         "raw_stress": raw_stress,
@@ -615,11 +984,14 @@ def compute_national_models(
     recency_half_life_yr: Optional[float] = 4.5,
     include_dow: bool = True,
     ar_alpha: float = 0.0,
+    use_v3_calendar: bool = True,
+    use_smooth_splines: bool = True,
+    use_multihazard_v3: bool = True,
     per_uls_params: Optional[Dict[str, Dict[str, Any]]] = None,
     hybrid_residuals: Optional[Dict[str, np.ndarray]] = None,
     use_ipma_bias: bool = True,
 ) -> Dict[str, Any]:
-    """Train and evaluate all 41 ULS, 20 Districts, and 308 Municipalities with calibrated ARTIC (0 - 100)."""
+    """Train and evaluate all 41 ULS, 20 Districts, and 308 Municipalities with calibrated ARTIC v3.0 (0 - 100)."""
     own_conn = conn is None
     if own_conn:
         conn = get_connection()
@@ -630,7 +1002,8 @@ def compute_national_models(
         dates = weather_pivots["dates"]
         is_fc = weather_pivots["is_forecast"]
         n_dates = len(dates)
-        flu_by_reg = load_regional_flu_series(conn, dates)
+        aq_pivots = load_air_quality_pivots(conn, dates)
+        resp_by_reg = load_regional_respiratory_series(conn, dates)
 
         ipma_bias = compute_ipma_station_bias(conn, weather_pivots, meta["uls_41"]) if use_ipma_bias else {}
 
@@ -668,9 +1041,12 @@ def compute_national_models(
             uid = u["id"]
             macro = u["macro_region"]
             flu_key = MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional")
-            flu_arr = flu_by_reg.get(flu_key, flu_by_reg["Nacional"])
+            resp_d = resp_by_reg.get(flu_key, resp_by_reg["Nacional"])
+            flu_arr = resp_d["ili"]
             bias_c = ipma_bias.get(uid, 0.0)
-            w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=bias_c)
+            w = downscale_point_weather(
+                u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=bias_c, aq_pivots=aq_pivots
+            )
 
             deaths_arr = uls_piv[uid].to_numpy(dtype=float) if uid in uls_piv.columns else np.full(n_dates, np.nan)
             up = (per_uls_params or {}).get(uid, {})
@@ -678,6 +1054,11 @@ def compute_national_models(
             u_ar = float(up.get("ar_alpha", ar_alpha))
             u_hl = up.get("recency_half_life_yr", recency_half_life_yr)
             u_dow = bool(up.get("include_dow", include_dow))
+            u_cal = bool(up.get("use_v3_calendar", use_v3_calendar))
+            u_spl = bool(up.get("use_smooth_splines", use_smooth_splines))
+            u_mh = bool(up.get("use_multihazard_v3", use_multihazard_v3))
+            u_link = str(up.get("link_mode", "additive"))
+            u_null = bool(up.get("null_model", False))
             w_hyb = float(up.get("lgbm_weight", 0.0))
 
             fit = fit_serfling_and_dlnm(
@@ -691,6 +1072,12 @@ def compute_national_models(
                 include_dow=u_dow,
                 ar_alpha=u_ar,
                 elderly_pct=float(u.get("elderly_pct", 23.0)),
+                resp_extra=resp_d,
+                use_v3_calendar=u_cal,
+                use_smooth_splines=u_spl,
+                use_multihazard_v3=u_mh,
+                link_mode=u_link,
+                null_model=u_null,
             )
 
             if w_hyb > 0.0 and hybrid_residuals and uid in hybrid_residuals:
@@ -711,7 +1098,7 @@ def compute_national_models(
                 )
                 pred_lo = np.maximum(0.0, pred_deaths - 1.645 * fit["sigma_r"])
                 pred_hi = pred_deaths + 1.645 * fit["sigma_r"]
-                champion_model = up.get("champion_family", "Hybrid-Stack (DLNM+AR+LGBM)")
+                champion_model = up.get("champion_family", "Hybrid-Stack v3.0 (DLNM+AR+LGBM)")
             else:
                 pred_deaths = fit["pred_deaths"]
                 pred_excess = fit["pred_excess"]
@@ -722,13 +1109,14 @@ def compute_national_models(
                 knots = tuple(fit["artic_knots"])
                 champion_model = up.get(
                     "champion_family",
-                    "DLNM-StateCalibrated" if u_ar > 0 else "DLNM-AdaptiveRidge",
+                    "Serfling-NullGate" if u_null else ("DLNM-LogPoisson" if u_link == "log_poisson" else "DLNM-StateCalibrated"),
                 )
 
             uls_results[uid] = {
                 "meta": u,
                 "bias_c": bias_c,
                 "champion_model": champion_model,
+                "link_mode": fit["link_mode"],
                 "tuned_lambda": u_lam,
                 "tuned_ar_alpha": u_ar,
                 "tuned_lgbm_weight": w_hyb,
@@ -744,11 +1132,13 @@ def compute_national_models(
                 "pred_excess": pred_excess,
                 "excess_cold": fit["excess_cold"],
                 "excess_phen": fit["excess_phen"],
+                "excess_aq": fit["excess_aq"],
                 "excess_flu": fit["excess_flu"],
                 "artic": artic,
                 "raw_stress": raw_stress,
                 "weather": w,
                 "flu": flu_arr,
+                "ed_resp_pct": resp_d["ed_resp_pct"],
             }
 
         national_artic_mean = np.round(
@@ -761,8 +1151,11 @@ def compute_national_models(
             did = d["id"]
             macro = d["macro_region"]
             flu_key = MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional")
-            flu_arr = flu_by_reg.get(flu_key, flu_by_reg["Nacional"])
-            w = downscale_point_weather(d["lat"], d["lon"], d["elev_m"], weather_pivots, bias_c=0.0)
+            resp_d = resp_by_reg.get(flu_key, resp_by_reg["Nacional"])
+            flu_arr = resp_d["ili"]
+            w = downscale_point_weather(
+                d["lat"], d["lon"], d["elev_m"], weather_pivots, bias_c=0.0, aq_pivots=aq_pivots
+            )
             deaths_arr = dist_piv[did].to_numpy(dtype=float) if did in dist_piv.columns else np.full(n_dates, np.nan)
             fit = fit_serfling_and_dlnm(
                 dates,
@@ -774,11 +1167,16 @@ def compute_national_models(
                 recency_half_life_yr=recency_half_life_yr,
                 include_dow=include_dow,
                 ar_alpha=0.25,
+                resp_extra=resp_d,
+                use_v3_calendar=use_v3_calendar,
+                use_smooth_splines=use_smooth_splines,
+                use_multihazard_v3=use_multihazard_v3,
             )
             dist_results[did] = {
                 "meta": d,
                 "bias_c": 0.0,
-                "champion_model": "DLNM-StateCalibrated",
+                "champion_model": "DLNM-v3.0-StateCalibrated",
+                "link_mode": fit["link_mode"],
                 "tuned_lambda": ridge_lambda,
                 "tuned_ar_alpha": 0.25,
                 "tuned_lgbm_weight": 0.0,
@@ -794,11 +1192,13 @@ def compute_national_models(
                 "pred_excess": fit["pred_excess"],
                 "excess_cold": fit["excess_cold"],
                 "excess_phen": fit["excess_phen"],
+                "excess_aq": fit["excess_aq"],
                 "excess_flu": fit["excess_flu"],
                 "artic": fit["artic"],
                 "raw_stress": fit["raw_stress"],
                 "weather": w,
                 "flu": flu_arr,
+                "ed_resp_pct": resp_d["ed_resp_pct"],
             }
 
         # 3. Downscale calibrated ARTIC (0 - 100) onto all 308 Municipalities
@@ -819,7 +1219,6 @@ def compute_national_models(
             )
             tmin_w = w_m["tmin_c"][win_start:]
             phen_w = w_m["phenom_code"][win_start:]
-            # Local microclimate delta relative to parent ULS
             elev_cold_delta = np.clip((u_res["weather"]["tmin_c"][win_start:] - tmin_w) * 1.8, -5.0, 12.0)
             artic_m = np.clip(
                 np.round(u_res["artic"][win_start:] * aging_factor + elev_cold_delta, 1),
@@ -889,10 +1288,16 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
             fc_artic_9d = r["artic"][today_idx : min(n_dates, today_idx + 9)]
             peak_artic_9d = float(np.max(fc_artic_9d)) if len(fc_artic_9d) else today_artic
 
+            pm25_arr = r["weather"].get("pm25_mean", np.zeros(n_dates))
+            solar_arr = r["weather"].get("solar_mj", np.zeros(n_dates))
+            ed_arr = r.get("ed_resp_pct", np.zeros(n_dates))
+            exc_aq_arr = r.get("excess_aq", np.zeros(n_dates))
+
             packed[rid] = {
                 "meta": r["meta"],
                 "bias_c": r["bias_c"],
                 "champion_model": r["champion_model"],
+                "link_mode": r.get("link_mode", "additive"),
                 "tuned_lambda": r.get("tuned_lambda", 12.0),
                 "tuned_ar_alpha": r.get("tuned_ar_alpha", 0.0),
                 "tuned_lgbm_weight": r.get("tuned_lgbm_weight", 0.0),
@@ -908,6 +1313,9 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                     "today_tapp_min_c": round(float(r["weather"]["tapp_min_c"][today_idx]), 1),
                     "today_precip_mm": round(float(r["weather"]["precip_mm"][today_idx]), 1),
                     "today_wind_kmh": round(float(r["weather"]["wind_max_kmh"][today_idx]), 1),
+                    "today_pm25": round(float(pm25_arr[today_idx]), 1),
+                    "today_solar_mj": round(float(solar_arr[today_idx]), 1),
+                    "today_ed_resp_pct": round(float(ed_arr[today_idx]), 1),
                     "today_phenom_code": int(r["weather"]["phenom_code"][today_idx]),
                     "today_phenom_label": PHENOMENON_LABELS.get(int(r["weather"]["phenom_code"][today_idx]), "Normal"),
                     "today_flu_ili": round(float(r["flu"][today_idx]), 1),
@@ -930,12 +1338,14 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                     "pred_hi": np.round(r["pred_hi"][win_start:], 2).tolist(),
                     "excess_cold": np.round(r["excess_cold"][win_start:], 2).tolist(),
                     "excess_phen": np.round(r["excess_phen"][win_start:], 2).tolist(),
+                    "excess_aq": np.round(exc_aq_arr[win_start:], 2).tolist(),
                     "excess_flu": np.round(r["excess_flu"][win_start:], 2).tolist(),
                     "tmin_c": np.round(r["weather"]["tmin_c"][win_start:], 1).tolist(),
                     "tmax_c": np.round(r["weather"]["tmax_c"][win_start:], 1).tolist(),
                     "tapp_min_c": np.round(r["weather"]["tapp_min_c"][win_start:], 1).tolist(),
                     "precip_mm": np.round(r["weather"]["precip_mm"][win_start:], 1).tolist(),
                     "wind_max_kmh": np.round(r["weather"]["wind_max_kmh"][win_start:], 1).tolist(),
+                    "pm25_mean": np.round(pm25_arr[win_start:], 1).tolist(),
                     "phenom_code": r["weather"]["phenom_code"][win_start:].tolist(),
                     "flu_ili": np.round(r["flu"][win_start:], 1).tolist(),
                 },

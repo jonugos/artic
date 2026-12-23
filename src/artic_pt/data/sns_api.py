@@ -1,4 +1,4 @@
-"""Portal da Transparencia do SNS connector: all-region daily flu and hospital respiratory surveillance."""
+"""Portal da Transparencia do SNS connector: daily CSP flu + full 10-year 24/7 Hospital ED (CSH) respiratory & wait-time strain."""
 
 import logging
 import sqlite3
@@ -31,8 +31,9 @@ def _normalize_sns_region(raw: str) -> str:
 
 
 def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
-    """Sync daily CSP flu & hospital ED respiratory share across all 5 mainland health regions + Nacional."""
-    raw_csp = requests.get(f"{SNS_BASE}/atendimentos-nos-csp-gripe/exports/json", timeout=40).json()
+    """Sync daily CSP flu + full 10-year 24/7 Hospital ED respiratory rate, volume, and triage wait time."""
+    # 1. Primary Care (CSP) daily flu consultations
+    raw_csp = requests.get(f"{SNS_BASE}/atendimentos-nos-csp-gripe/exports/json", timeout=45).json()
     recs = []
     for r in raw_csp:
         dt = str(r.get("dia", ""))[:10]
@@ -52,21 +53,29 @@ def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
     nat["region"] = "Nacional"
     df_all = pd.concat([df.groupby(["region", "date"], as_index=False).sum(), nat], ignore_index=True)
 
-    ed_map: Dict[tuple, float] = {}
+    # 2. Full 10-year 24/7 Hospital ED (CSH) respiratory diagnosis rate, episode volume & triage wait time
+    ed_resp_map: Dict[tuple, float] = {}
+    ed_ep_map: Dict[tuple, float] = {}
+    ed_wait_map: Dict[tuple, float] = {}
     try:
-        r_csh = requests.get(
-            f"{SNS_BASE}/atividade-sindrome-gripal-csh/records",
-            params={"limit": 100, "order_by": "periodo desc"},
-            timeout=20,
-        )
-        if r_csh.status_code == 200:
-            for item in r_csh.json().get("results", []):
-                ind = str(item.get("indicador", "")).lower()
-                if "respirat" in ind and item.get("periodo") and item.get("valor") is not None:
-                    reg = _normalize_sns_region(item.get("ars", ""))
-                    ed_map[(reg, str(item["periodo"])[:10])] = round(float(item["valor"]), 2)
+        raw_csh = requests.get(f"{SNS_BASE}/atividade-sindrome-gripal-csh/exports/json", timeout=55).json()
+        for item in raw_csh:
+            dt = str(item.get("periodo", ""))[:10]
+            val = item.get("valor")
+            if not dt or val is None:
+                continue
+            reg = _normalize_sns_region(item.get("ars", ""))
+            ind = str(item.get("indicador", "")).lower()
+            v = float(val)
+            if "respirat" in ind:
+                ed_resp_map[(reg, dt)] = round(v, 3)
+            elif "episódios de urgência" in ind or "episodios de urgencia" in ind:
+                if "verde" not in ind and "azul" not in ind:
+                    ed_ep_map[(reg, dt)] = round(v, 1)
+            elif "tempo médio de espera" in ind or "tempo medio de espera" in ind:
+                ed_wait_map[(reg, dt)] = round(v, 1)
     except Exception as exc:
-        logger.warning("ARS CSH respiratory fetch skipped: %s", exc)
+        logger.warning("Full CSH Hospital ED fetch skipped: %s", exc)
 
     flu_rows = []
     for reg, grp in df_all.groupby("region"):
@@ -76,18 +85,39 @@ def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
         rate_1k = np.where(rt > 0, (rf / rt) * 1000.0, 0.0)
         ili = np.round(np.clip(rate_1k * 15.0, 0.0, 220.0), 1)
         for row, ili_v in zip(g.itertuples(), ili):
-            ed_v = ed_map.get((reg, row.date))
-            flu_rows.append((reg, row.date, float(row.csp_total), float(row.csp_flu), float(ili_v), ed_v))
+            k = (reg, row.date)
+            flu_rows.append(
+                (
+                    reg,
+                    row.date,
+                    float(row.csp_total),
+                    float(row.csp_flu),
+                    float(ili_v),
+                    ed_resp_map.get(k),
+                    ed_ep_map.get(k),
+                    ed_wait_map.get(k),
+                )
+            )
 
     conn.executemany(
         """
         INSERT OR REPLACE INTO sns_flu_regional_daily(
-            region, date, csp_total, csp_flu, ili_equiv_index, ed_resp_pct
-        ) VALUES (?, ?, ?, ?, ?, ?)
+            region, date, csp_total, csp_flu, ili_equiv_index, ed_resp_pct, ed_episodes, ed_wait_min
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
         flu_rows,
     )
     conn.commit()
     set_meta(conn, "sns_last_sync", utc_now_iso())
-    logger.info("Synced SNS national: %d regional flu rows.", len(flu_rows))
-    return {"status": "ok", "flu_rows": len(flu_rows)}
+    logger.info(
+        "Synced SNS national: %d regional rows (%d ED resp, %d ED wait).",
+        len(flu_rows),
+        len(ed_resp_map),
+        len(ed_wait_map),
+    )
+    return {
+        "status": "ok",
+        "flu_rows": len(flu_rows),
+        "ed_resp_rows": len(ed_resp_map),
+        "ed_wait_rows": len(ed_wait_map),
+    }

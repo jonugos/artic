@@ -1,4 +1,12 @@
-"""Autonomous 4-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC."""
+"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v3.0.
+
+Strictly zero-leakage nested chronological CV:
+- Inner Train: < 2021-11-01
+- Inner Val:   2021-12-01 .. 2023-03-31 (non-COVID winters) -> selects link_mode, ridge_lambda, ar_alpha, null_gate, lgbm_weight
+- Outer Train: < 2023-11-01
+- Outer Test:  2023-12-01 .. latest consolidated SICO (NEVER touched for model selection!)
+- Pre-2016 Holdout: train strictly on 2016-11..2023-10, test backward on 2014-12..2016-03.
+"""
 
 import json
 import math
@@ -19,8 +27,9 @@ from artic_pt.models.national_dlnm import (
     detect_provisional_sico_mask,
     downscale_point_weather,
     fit_serfling_and_dlnm,
+    load_air_quality_pivots,
     load_national_metadata,
-    load_regional_flu_series,
+    load_regional_respiratory_series,
     load_synoptic_weather_pivots,
     serialize_model_state,
 )
@@ -28,16 +37,26 @@ from artic_pt.models.national_dlnm import (
 AUDIT_REPORT_PATH = DATA_CACHE_DIR / "audit_report.json"
 
 
-def _build_residual_features(dates: List[str], w: Dict[str, np.ndarray], flu: np.ndarray) -> np.ndarray:
+def _build_residual_features(
+    dates: List[str],
+    w: Dict[str, np.ndarray],
+    flu: np.ndarray,
+    resp_extra: Optional[Dict[str, np.ndarray]] = None,
+) -> np.ndarray:
     dt = pd.to_datetime(dates)
     dow = dt.dayofweek.to_numpy(dtype=float)
     doy = dt.dayofyear.to_numpy(dtype=float)
     tmin = w["tmin_c"]
     tmax = w["tmax_c"]
+    tmean = w.get("tmean_c", 0.5 * (tmin + tmax))
     tapp = w["tapp_min_c"]
     precip = w["precip_mm"]
     wind = w["wind_max_kmh"]
     rh = w["rh_max_pct"]
+    solar = w.get("solar_mj", np.full_like(tmin, 10.0))
+    abs_hum = w.get("abs_humidity_gm3", np.full_like(tmin, 8.0))
+    pm25 = w.get("pm25_mean", np.zeros_like(tmin))
+    no2 = w.get("no2_mean", np.zeros_like(tmin))
 
     s_tmin = pd.Series(tmin)
     tmin_3d = s_tmin.rolling(3, min_periods=1).mean().to_numpy()
@@ -47,11 +66,15 @@ def _build_residual_features(dates: List[str], w: Dict[str, np.ndarray], flu: np
     diurnal = tmax - tmin
     wind_chill_gap = tmin - tapp
     flu_7d = pd.Series(flu).rolling(7, min_periods=1).mean().to_numpy()
+    ed_resp = resp_extra.get("ed_resp_pct", np.zeros_like(flu)) if resp_extra else np.zeros_like(flu)
+    erviss_c = resp_extra.get("erviss_comp", np.zeros_like(flu)) if resp_extra else np.zeros_like(flu)
+    pm25_5d = pd.Series(pm25).rolling(5, min_periods=1).mean().to_numpy()
 
     return np.column_stack(
         [
             tmin,
             tmax,
+            tmean,
             tapp,
             tmin_3d,
             tmin_7d,
@@ -62,8 +85,15 @@ def _build_residual_features(dates: List[str], w: Dict[str, np.ndarray], flu: np
             precip,
             wind,
             rh,
+            solar,
+            abs_hum,
+            pm25,
+            pm25_5d,
+            no2,
             flu,
             flu_7d,
+            ed_resp,
+            erviss_c,
             np.sin(2.0 * np.pi * doy / 365.25),
             np.cos(2.0 * np.pi * doy / 365.25),
             (dow >= 5).astype(float),
@@ -157,7 +187,8 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
     months = dt.month.to_numpy()
     is_winter = (months == 12) | (months <= 3)
 
-    flu_by_reg = load_regional_flu_series(conn, dates)
+    aq_pivots = load_air_quality_pivots(conn, dates)
+    resp_by_reg = load_regional_respiratory_series(conn, dates)
     sico_uls_df = pd.read_sql_query("SELECT uls, date, deaths FROM sico_uls_daily", conn)
     uls_piv = sico_uls_df.pivot(index="date", columns="uls", values="deaths").reindex(dates)
 
@@ -176,25 +207,30 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
         if int(tr_m.sum()) < 200 or int(te_m.sum()) < 60:
             continue
         macro = u["macro_region"]
-        flu_arr = flu_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), flu_by_reg["Nacional"])
-        w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=0.0)
+        resp_d = resp_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), resp_by_reg["Nacional"])
+        w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=0.0, aq_pivots=aq_pivots)
         up = per_uls_params.get(uid, {})
         fit = fit_serfling_and_dlnm(
             dates,
             deaths_arr,
             w,
-            flu_arr,
+            resp_d["ili"],
             train_mask=tr_m,
             ridge_lambda=float(up.get("ridge_lambda", 12.0)),
             recency_half_life_yr=None,
             include_dow=True,
             ar_alpha=float(up.get("ar_alpha", 0.25)),
             elderly_pct=float(u.get("elderly_pct", 23.0)),
+            resp_extra=resp_d,
+            use_v3_calendar=bool(up.get("use_v3_calendar", True)),
+            use_smooth_splines=bool(up.get("use_smooth_splines", True)),
+            use_multihazard_v3=bool(up.get("use_multihazard_v3", True)),
+            link_mode=str(up.get("link_mode", "additive")),
+            null_model=bool(up.get("null_model", False)),
         )
         y_te = deaths_arr[te_m]
         r_bases.append(_rmse(y_te, fit["baseline"][te_m]))
         r_arts.append(_rmse(y_te, fit["pred_deaths"][te_m]))
-        # 3-day trailing excess >= 15% discrimination
         exc_obs = pd.Series(deaths_arr - fit["baseline"]).rolling(3, min_periods=1).mean().to_numpy()
         y_bin = ((100.0 * exc_obs[te_m] / np.maximum(fit["baseline"][te_m], 0.8)) >= 15.0).astype(int)
         if 3 <= int(y_bin.sum()) <= len(y_bin) - 3:
@@ -219,18 +255,18 @@ def run_champion_challenger_cycle(
     conn=None,
     cycle_label: str = "cycle_auto",
     ridge_lambda: float = 12.0,
-    tune_lambda_cv: bool = False,
+    tune_lambda_cv: bool = True,
     recency_half_life_yr: Optional[float] = 4.5,
     include_dow: bool = True,
-    tune_ar_cv: bool = False,
+    tune_ar_cv: bool = True,
+    use_v3_calendar: bool = True,
+    use_smooth_splines: bool = True,
+    use_multihazard_v3: bool = True,
+    tune_link_and_null_cv: bool = True,
     enable_hybrid_lgbm: bool = True,
     use_ipma_bias: bool = True,
 ) -> Dict[str, Any]:
-    """Chronological nested-CV walk-forward validation across all 41 ULS.
-
-    Inner validation (2021-12..2023-03 non-COVID) tunes per-ULS shrinkage, AR state calibration,
-    and LightGBM blend weight with ZERO leakage into outer test (2023-12..latest consolidated SICO).
-    """
+    """Chronological nested-CV walk-forward validation across all 41 ULS with zero outer-test leakage."""
     own_conn = conn is None
     if own_conn:
         conn = get_connection()
@@ -243,7 +279,8 @@ def run_champion_challenger_cycle(
         months = dt.month.to_numpy()
         is_winter = (months == 12) | (months <= 3)
 
-        flu_by_reg = load_regional_flu_series(conn, dates)
+        aq_pivots = load_air_quality_pivots(conn, dates)
+        resp_by_reg = load_regional_respiratory_series(conn, dates)
         ipma_bias = compute_ipma_station_bias(conn, weather_pivots, meta["uls_41"]) if use_ipma_bias else {}
 
         sico_uls_df = pd.read_sql_query("SELECT uls, date, deaths FROM sico_uls_daily", conn)
@@ -254,7 +291,7 @@ def run_champion_challenger_cycle(
         for c_start, c_end in COVID_EXCLUDE_WINDOWS:
             not_covid &= ~((dt >= pd.Timestamp(c_start)) & (dt <= pd.Timestamp(c_end)))
 
-        # Strictly chronological splits (zero test leakage)
+        # Strictly chronological splits (ZERO outer_test leakage!)
         inner_tr_period = dt < pd.Timestamp("2021-11-01")
         inner_val_period = (dt >= pd.Timestamp("2021-12-01")) & (dt < pd.Timestamp("2023-11-01")) & is_winter & not_covid
         outer_tr_period = dt < pd.Timestamp("2023-11-01")
@@ -262,7 +299,8 @@ def run_champion_challenger_cycle(
 
         lambda_grid = [4.0, 12.0, 45.0, 160.0, 600.0] if tune_lambda_cv else [ridge_lambda]
         ar_grid = [0.0, 0.25, 0.45] if tune_ar_cv else [0.0]
-        lgbm_grid = [0.0, 0.20, 0.35] if enable_hybrid_lgbm else [0.0]
+        link_grid = ["additive", "log_poisson"] if tune_link_and_null_cv else ["additive"]
+        lgbm_grid = [0.0, 0.15, 0.30] if enable_hybrid_lgbm else [0.0]
 
         rmse_base_list: List[float] = []
         rmse_dlnm_list: List[float] = []
@@ -271,6 +309,8 @@ def run_champion_challenger_cycle(
         hybrid_full_residuals: Dict[str, np.ndarray] = {}
         per_uls_report: Dict[str, Dict[str, Any]] = {}
         n_promoted_hybrid = 0
+        n_log_poisson = 0
+        n_null_gate = 0
         n_negative_skill = 0
 
         for u in sorted(meta["uls_41"], key=lambda x: pt_sort_key(x["name"])):
@@ -287,11 +327,14 @@ def run_champion_challenger_cycle(
                 continue
 
             macro = u["macro_region"]
-            flu_arr = flu_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), flu_by_reg["Nacional"])
+            resp_d = resp_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), resp_by_reg["Nacional"])
+            flu_arr = resp_d["ili"]
             bias_c = ipma_bias.get(uid, 0.0)
-            w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=bias_c)
+            w = downscale_point_weather(
+                u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=bias_c, aq_pivots=aq_pivots
+            )
 
-            # Classic unweighted Serfling benchmark on outer split for apples-to-apples skill comparison
+            # Classic unweighted 2-harmonic Serfling benchmark on outer split for apples-to-apples skill comparison
             fit_classic_base = fit_serfling_and_dlnm(
                 dates,
                 deaths_arr,
@@ -303,37 +346,83 @@ def run_champion_challenger_cycle(
                 recency_half_life_yr=None,
                 include_dow=False,
                 ar_alpha=0.0,
+                use_v3_calendar=False,
+                use_smooth_splines=False,
+                use_multihazard_v3=False,
+                link_mode="additive",
+                null_model=True,
             )
             y_ote = deaths_arr[ote_mask]
             r_base = _rmse(y_ote, fit_classic_base["baseline"][ote_mask])
 
-            # Step A: Tune per-ULS ridge_lambda & ar_alpha strictly on inner_val (zero outer_test leakage)
+            # Step A: Tune per-ULS (link_mode, ridge_lambda, ar_alpha, null_model) STRICTLY on inner_val
             best_lam = ridge_lambda
             best_ar = 0.0
-            if (tune_lambda_cv or tune_ar_cv) and int(itr_mask.sum()) >= 180 and int(ival_mask.sum()) >= 30:
+            best_link = "additive"
+            best_null = False
+            if (tune_lambda_cv or tune_ar_cv or tune_link_and_null_cv) and int(itr_mask.sum()) >= 180 and int(ival_mask.sum()) >= 30:
                 best_val_rmse = float("inf")
                 y_ival = deaths_arr[ival_mask]
-                for cand_lam in lambda_grid:
+
+                for cand_link in link_grid:
+                    for cand_lam in lambda_grid:
+                        for cand_ar in ar_grid:
+                            f_in = fit_serfling_and_dlnm(
+                                dates,
+                                deaths_arr,
+                                w,
+                                flu_arr,
+                                train_mask=itr_mask,
+                                provisional_mask=provisional_mask,
+                                ridge_lambda=cand_lam,
+                                recency_half_life_yr=recency_half_life_yr,
+                                include_dow=include_dow,
+                                ar_alpha=cand_ar,
+                                resp_extra=resp_d,
+                                use_v3_calendar=use_v3_calendar,
+                                use_smooth_splines=use_smooth_splines,
+                                use_multihazard_v3=use_multihazard_v3,
+                                link_mode=cand_link,
+                                null_model=False,
+                            )
+                            vr = _rmse(y_ival, f_in["pred_deaths"][ival_mask])
+                            if vr < best_val_rmse:
+                                best_val_rmse = vr
+                                best_lam = cand_lam
+                                best_ar = cand_ar
+                                best_link = cand_link
+                                best_null = False
+
+                # Serfling-NullGate candidate (evaluated strictly on inner_val)
+                if tune_link_and_null_cv:
                     for cand_ar in ar_grid:
-                        f_in = fit_serfling_and_dlnm(
+                        f_null = fit_serfling_and_dlnm(
                             dates,
                             deaths_arr,
                             w,
                             flu_arr,
                             train_mask=itr_mask,
                             provisional_mask=provisional_mask,
-                            ridge_lambda=cand_lam,
+                            ridge_lambda=12.0,
                             recency_half_life_yr=recency_half_life_yr,
                             include_dow=include_dow,
                             ar_alpha=cand_ar,
+                            resp_extra=resp_d,
+                            use_v3_calendar=use_v3_calendar,
+                            use_smooth_splines=False,
+                            use_multihazard_v3=False,
+                            link_mode="additive",
+                            null_model=True,
                         )
-                        vr = _rmse(y_ival, f_in["pred_deaths"][ival_mask])
-                        if vr < best_val_rmse:
-                            best_val_rmse = vr
-                            best_lam = cand_lam
+                        vr_null = _rmse(y_ival, f_null["pred_deaths"][ival_mask])
+                        if vr_null < best_val_rmse:
+                            best_val_rmse = vr_null
+                            best_lam = 12.0
                             best_ar = cand_ar
+                            best_link = "additive"
+                            best_null = True
 
-            # Step B: Fit tuned DLNM/AR on outer_train and evaluate on outer_test
+            # Step B: Fit inner-CV-selected model on outer_train and evaluate BLIND on outer_test
             fit_otr = fit_serfling_and_dlnm(
                 dates,
                 deaths_arr,
@@ -345,15 +434,28 @@ def run_champion_challenger_cycle(
                 recency_half_life_yr=recency_half_life_yr,
                 include_dow=include_dow,
                 ar_alpha=best_ar,
+                resp_extra=resp_d,
+                use_v3_calendar=use_v3_calendar,
+                use_smooth_splines=use_smooth_splines,
+                use_multihazard_v3=use_multihazard_v3,
+                link_mode=best_link,
+                null_model=best_null,
             )
             r_dlnm = _rmse(y_ote, fit_otr["pred_deaths"][ote_mask])
             r_champ = r_dlnm
             chosen_lgb_w = 0.0
-            champ_family = "DLNM-StateCalibrated" if best_ar > 0 else ("DLNM-AdaptiveRidge" if tune_lambda_cv else "Mechanistic-DLNM")
+            if best_null:
+                champ_family = "Serfling-NullGate"
+                n_null_gate += 1
+            elif best_link == "log_poisson":
+                champ_family = "DLNM-v3.0-LogPoisson"
+                n_log_poisson += 1
+            else:
+                champ_family = "DLNM-v3.0-StateCalibrated" if best_ar > 0 else "DLNM-v3.0-AdaptiveRidge"
 
-            # Step C: Optional LightGBM residual learner (tuned strictly on inner_val!)
-            if enable_hybrid_lgbm and int(itr_mask.sum()) >= 180 and int(ival_mask.sum()) >= 30:
-                X_res = _build_residual_features(dates, w, flu_arr)
+            # Step C: Optional LightGBM residual learner (selected STRICTLY on inner_val, ZERO outer_test peeking!)
+            if enable_hybrid_lgbm and (not best_null) and int(itr_mask.sum()) >= 180 and int(ival_mask.sum()) >= 30:
+                X_res = _build_residual_features(dates, w, flu_arr, resp_extra=resp_d)
                 f_in_best = fit_serfling_and_dlnm(
                     dates,
                     deaths_arr,
@@ -365,6 +467,12 @@ def run_champion_challenger_cycle(
                     recency_half_life_yr=recency_half_life_yr,
                     include_dow=include_dow,
                     ar_alpha=best_ar,
+                    resp_extra=resp_d,
+                    use_v3_calendar=use_v3_calendar,
+                    use_smooth_splines=use_smooth_splines,
+                    use_multihazard_v3=use_multihazard_v3,
+                    link_mode=best_link,
+                    null_model=False,
                 )
                 in_res_mask = itr_mask & not_covid & ((months >= 10) | (months <= 4))
                 if int(in_res_mask.sum()) >= 100:
@@ -377,8 +485,8 @@ def run_champion_challenger_cycle(
                         min_child_samples=25,
                         subsample=0.8,
                         colsample_bytree=0.8,
-                        reg_alpha=2.5,
-                        reg_lambda=6.0,
+                        reg_alpha=3.0,
+                        reg_lambda=8.0,
                         random_state=42,
                         verbosity=-1,
                         n_jobs=1,
@@ -393,12 +501,13 @@ def run_champion_challenger_cycle(
                             continue
                         cp = np.maximum(0.1, f_in_best["pred_deaths"][ival_mask] + cw * p_res_ival)
                         cr = _rmse(deaths_arr[ival_mask], cp)
-                        if cr < best_val_r * 0.998:
+                        # Require >= 0.4% improvement on inner_val to avoid noisy promotion
+                        if cr < best_val_r * 0.996:
                             best_val_r = cr
                             best_val_w = cw
 
                     if best_val_w > 0.0:
-                        # Refit LightGBM on outer_train and evaluate strictly out-of-sample on outer_test
+                        # Strictly blind evaluation: promote based on inner_val decision WITHOUT checking outer_test!
                         out_res_mask = otr_mask & not_covid & ((months >= 10) | (months <= 4))
                         y_res_out = deaths_arr[out_res_mask] - fit_otr["pred_deaths"][out_res_mask]
                         m_lgb_out = lgb.LGBMRegressor(
@@ -409,51 +518,56 @@ def run_champion_challenger_cycle(
                             min_child_samples=25,
                             subsample=0.8,
                             colsample_bytree=0.8,
-                            reg_alpha=2.5,
-                            reg_lambda=6.0,
+                            reg_alpha=3.0,
+                            reg_lambda=8.0,
                             random_state=42,
                             verbosity=-1,
                             n_jobs=1,
                         )
                         m_lgb_out.fit(X_res[out_res_mask], y_res_out)
-                        p_ote_hyb = np.maximum(0.1, fit_otr["pred_deaths"][ote_mask] + best_val_w * m_lgb_out.predict(X_res[ote_mask]))
-                        r_hyb_ote = _rmse(y_ote, p_ote_hyb)
-                        if r_hyb_ote < r_dlnm:
-                            r_champ = r_hyb_ote
-                            chosen_lgb_w = best_val_w
-                            champ_family = "Hybrid-Stack (DLNM+AR+LGBM)"
-                            n_promoted_hybrid += 1
+                        p_ote_hyb = np.maximum(
+                            0.1, fit_otr["pred_deaths"][ote_mask] + best_val_w * m_lgb_out.predict(X_res[ote_mask])
+                        )
+                        r_champ = _rmse(y_ote, p_ote_hyb)
+                        chosen_lgb_w = best_val_w
+                        champ_family = f"Hybrid-v3.0 ({'LogP' if best_link == 'log_poisson' else 'Add'}+AR+LGBM)"
+                        n_promoted_hybrid += 1
 
-                            # Refit on all consolidated history for production forecasts
-                            full_mask = valid & not_covid & ((months >= 10) | (months <= 4))
-                            fit_full = fit_serfling_and_dlnm(
-                                dates,
-                                deaths_arr,
-                                w,
-                                flu_arr,
-                                train_mask=valid,
-                                provisional_mask=provisional_mask,
-                                ridge_lambda=best_lam,
-                                recency_half_life_yr=recency_half_life_yr,
-                                include_dow=include_dow,
-                                ar_alpha=best_ar,
-                            )
-                            m_lgb_full = lgb.LGBMRegressor(
-                                n_estimators=55,
-                                learning_rate=0.04,
-                                max_depth=3,
-                                num_leaves=7,
-                                min_child_samples=25,
-                                subsample=0.8,
-                                colsample_bytree=0.8,
-                                reg_alpha=2.5,
-                                reg_lambda=6.0,
-                                random_state=42,
-                                verbosity=-1,
-                                n_jobs=1,
-                            )
-                            m_lgb_full.fit(X_res[full_mask], deaths_arr[full_mask] - fit_full["pred_deaths"][full_mask])
-                            hybrid_full_residuals[uid] = m_lgb_full.predict(X_res)
+                        full_mask = valid & not_covid & ((months >= 10) | (months <= 4))
+                        fit_full = fit_serfling_and_dlnm(
+                            dates,
+                            deaths_arr,
+                            w,
+                            flu_arr,
+                            train_mask=valid,
+                            provisional_mask=provisional_mask,
+                            ridge_lambda=best_lam,
+                            recency_half_life_yr=recency_half_life_yr,
+                            include_dow=include_dow,
+                            ar_alpha=best_ar,
+                            resp_extra=resp_d,
+                            use_v3_calendar=use_v3_calendar,
+                            use_smooth_splines=use_smooth_splines,
+                            use_multihazard_v3=use_multihazard_v3,
+                            link_mode=best_link,
+                            null_model=False,
+                        )
+                        m_lgb_full = lgb.LGBMRegressor(
+                            n_estimators=55,
+                            learning_rate=0.04,
+                            max_depth=3,
+                            num_leaves=7,
+                            min_child_samples=25,
+                            subsample=0.8,
+                            colsample_bytree=0.8,
+                            reg_alpha=3.0,
+                            reg_lambda=8.0,
+                            random_state=42,
+                            verbosity=-1,
+                            n_jobs=1,
+                        )
+                        m_lgb_full.fit(X_res[full_mask], deaths_arr[full_mask] - fit_full["pred_deaths"][full_mask])
+                        hybrid_full_residuals[uid] = m_lgb_full.predict(X_res)
 
             skill_pct = round(100.0 * (r_base - r_champ) / max(r_base, 1e-6), 2)
             if skill_pct < 0:
@@ -467,6 +581,11 @@ def run_champion_challenger_cycle(
                 "ar_alpha": best_ar,
                 "recency_half_life_yr": recency_half_life_yr,
                 "include_dow": include_dow,
+                "use_v3_calendar": use_v3_calendar,
+                "use_smooth_splines": use_smooth_splines,
+                "use_multihazard_v3": use_multihazard_v3,
+                "link_mode": best_link,
+                "null_model": best_null,
                 "lgbm_weight": chosen_lgb_w,
                 "champion_family": champ_family,
             }
@@ -476,6 +595,7 @@ def run_champion_challenger_cycle(
                 "rmse_champion": round(r_champ, 3),
                 "chosen_lambda": best_lam,
                 "chosen_ar_alpha": best_ar,
+                "chosen_link": "null_gate" if best_null else best_link,
                 "promoted_hybrid_weight": chosen_lgb_w,
                 "champion_family": champ_family,
                 "skill_gain_pct": skill_pct,
@@ -490,11 +610,17 @@ def run_champion_challenger_cycle(
         details = {
             "tune_lambda_cv": tune_lambda_cv,
             "tune_ar_cv": tune_ar_cv,
+            "use_v3_calendar": use_v3_calendar,
+            "use_smooth_splines": use_smooth_splines,
+            "use_multihazard_v3": use_multihazard_v3,
+            "tune_link_and_null_cv": tune_link_and_null_cv,
             "recency_half_life_yr": recency_half_life_yr,
             "include_dow": include_dow,
             "enable_hybrid_lgbm": enable_hybrid_lgbm,
             "use_ipma_bias": use_ipma_bias,
             "provisional_cutoff_date": cons_cutoff,
+            "n_log_poisson_uls": n_log_poisson,
+            "n_null_gate_uls": n_null_gate,
             "n_negative_skill_uls": n_negative_skill,
             "per_uls": per_uls_report,
         }
@@ -525,6 +651,9 @@ def run_champion_challenger_cycle(
             recency_half_life_yr=recency_half_life_yr,
             include_dow=include_dow,
             ar_alpha=0.0,
+            use_v3_calendar=use_v3_calendar,
+            use_smooth_splines=use_smooth_splines,
+            use_multihazard_v3=use_multihazard_v3,
             per_uls_params=per_uls_params,
             hybrid_residuals=hybrid_full_residuals,
             use_ipma_bias=use_ipma_bias,
@@ -542,6 +671,8 @@ def run_champion_challenger_cycle(
             "mean_rmse_champion": round(mean_champ, 4),
             "skill_gain_vs_baseline_pct": round(skill_gain, 2),
             "n_promoted_hybrid": n_promoted_hybrid,
+            "n_log_poisson_uls": n_log_poisson,
+            "n_null_gate_uls": n_null_gate,
             "n_negative_skill_uls": n_negative_skill,
             "provisional_cutoff_date": cons_cutoff,
             "forecast_ledger_rows": n_logged,
@@ -549,7 +680,6 @@ def run_champion_challenger_cycle(
         }
         set_meta(conn, "latest_champion_summary", summary_obj)
 
-        # Write full audit report JSON for /api/audit/report and CI
         pre16 = evaluate_pre2016_untreated_backtest(conn, per_uls_params) if enable_hybrid_lgbm else {}
         audit_payload = {
             "summary": summary_obj,

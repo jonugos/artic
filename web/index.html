@@ -256,7 +256,7 @@
         <div style="color: var(--muted); padding: 20px; text-align: center;">A carregar plataforma ARTIC...</div>
       </div>
       <footer class="panel-footer">
-        Desenvolvido por João Rocha Gomes | Dados Abertos: DGS eVM/SICO, IPMA, SNS, INE, Open-Meteo
+        Desenvolvido por João Rocha Gomes | Dados Abertos: DGS eVM/SICO, IPMA, SNS, ECDC ERVISS, CAMS/Open-Meteo, INE
       </footer>
     </aside>
   </main>
@@ -734,7 +734,7 @@
 
         <div>
           <div class="dossier-title">${d.region_id}</div>
-          <div class="dossier-sub">${d.meta.macro_region || ""} | Pop: ${(d.meta.pop || 0).toLocaleString("pt-PT")} | &gt;=65a: ${d.meta.elderly_pct || "-"}% | Modelo: ${d.champion_model}</div>
+          <div class="dossier-sub">${d.meta.macro_region || ""} | Pop: ${(d.meta.pop || 0).toLocaleString("pt-PT")} | &gt;=65a: ${d.meta.elderly_pct || "-"}% | Modelo: ${d.champion_model} (${d.link_mode || "additive"})</div>
         </div>
 
         <div class="kpi-grid">
@@ -749,9 +749,9 @@
             <div class="kpi-sub">Pico em ${s.peak_date_14d || "-"}</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Meteorologia Hoje</div>
+            <div class="kpi-label">Meteorologia &amp; Ar Hoje</div>
             <div class="kpi-val">${fmtNum(s.today_tmin_c, 1)} C <span style="font-size:12px; color:var(--muted);">(ST ${fmtNum(s.today_tapp_min_c, 1)} C)</span></div>
-            <div class="kpi-sub">${s.today_phenom_label || "Normal"}</div>
+            <div class="kpi-sub">${s.today_phenom_label || "Normal"} | PM2.5: ${fmtNum(s.today_pm25, 1)} ug/m3 | Solar: ${fmtNum(s.today_solar_mj, 1)} MJ</div>
           </div>
           <div class="kpi-card">
             <div class="kpi-label">Obitos Prev. / Esperados</div>
@@ -815,7 +815,7 @@
           <div class="chart-box"><canvas id="chartDeaths"></canvas></div>
         </div>
         <div class="section-card">
-          <div class="section-title">Atribuicao Causal (Excesso Diario: Frio vs Fenomenos vs Gripe)</div>
+          <div class="section-title">Atribuicao Causal (Excesso Diario: Frio, Fenomenos, PM2.5/NO2, Gripe/ED)</div>
           <div class="chart-box"><canvas id="chartAttrib"></canvas></div>
         </div>
       `;
@@ -891,7 +891,8 @@
           datasets: [
             { label: "Frio (DLNM)", data: ws.excess_cold, backgroundColor: "#38bdf8", stack: "s1" },
             { label: "Vento/Fenomenos", data: ws.excess_phen, backgroundColor: "#a855f7", stack: "s1" },
-            { label: "Gripe SNS", data: ws.excess_flu, backgroundColor: "#f59e0b", stack: "s1" },
+            { label: "Poluicao PM2.5/NO2", data: ws.excess_aq || [], backgroundColor: "#10b981", stack: "s1" },
+            { label: "Gripe/ED/ERVISS", data: ws.excess_flu, backgroundColor: "#f59e0b", stack: "s1" },
           ],
         },
         options: { ...commonOpts, scales: { ...commonOpts.scales, x: { ...commonOpts.scales.x, stacked: true }, y: { ...commonOpts.scales.y, stacked: true } } },

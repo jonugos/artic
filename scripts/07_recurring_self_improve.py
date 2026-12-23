@@ -9,7 +9,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
+from artic_pt.data.air_quality import sync_air_quality
 from artic_pt.data.db import get_connection
+from artic_pt.data.erviss_virology import sync_erviss_virology
 from artic_pt.data.evm_sico import sync_evm_sico
 from artic_pt.data.ipma_live import sync_ipma_live
 from artic_pt.data.sns_api import sync_sns_national
@@ -21,13 +23,15 @@ def run_once(skip_sync: bool = False) -> dict:
     conn = get_connection()
     try:
         if not skip_sync:
-            print("[ARTIC Recurring] Syncing DGS eVM/SICO, IPMA, Open-Meteo, and SNS...")
+            print("[ARTIC Recurring] Syncing DGS eVM/SICO, IPMA, Open-Meteo (11-var + CAMS AQ), ECDC ERVISS, and SNS...")
             sync_ipma_live(conn)
             sync_evm_sico(conn)
             sync_national_weather(conn)
+            sync_air_quality(conn)
+            sync_erviss_virology(conn)
             sync_sns_national(conn)
 
-        print("[ARTIC Recurring] Running nested-CV multi-family Champion-Challenger tournament...")
+        print("[ARTIC Recurring] Running nested-CV multi-family Champion-Challenger tournament (v3.0)...")
         res = run_champion_challenger_cycle(
             conn=conn,
             cycle_label="cycle_recurring_autonomous",
@@ -36,6 +40,10 @@ def run_once(skip_sync: bool = False) -> dict:
             recency_half_life_yr=4.5,
             include_dow=True,
             tune_ar_cv=True,
+            use_v3_calendar=True,
+            use_smooth_splines=True,
+            use_multihazard_v3=True,
+            tune_link_and_null_cv=True,
             enable_hybrid_lgbm=True,
             use_ipma_bias=True,
         )

@@ -1,10 +1,10 @@
-"""SQLite WAL persistence layer for ARTIC."""
+"""SQLite WAL persistence layer for ARTIC v3.0 (multi-hazard open data + self-improvement ledger)."""
 
 import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from artic_pt.config import DB_PATH
 
@@ -24,6 +24,13 @@ def assign_winter_season(date_str: str) -> Optional[str]:
     if 1 <= m <= 3:
         return f"{y - 1}-{y}"
     return None
+
+
+def _ensure_columns(conn: sqlite3.Connection, table: str, col_defs: List[Tuple[str, str]]) -> None:
+    existing = {r["name"] for r in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    for col, ctype in col_defs:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN {col} {ctype}")
 
 
 def get_connection(db_path: Path = None) -> sqlite3.Connection:
@@ -61,6 +68,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
             deaths_75_84 REAL,
             deaths_85p REAL,
             deaths_65p REAL
+        );
+
+        CREATE TABLE IF NOT EXISTS sico_national_causes_daily (
+            date TEXT PRIMARY KEY,
+            deaths_natural REAL,
+            deaths_external REAL,
+            deaths_investigation REAL,
+            natural_share REAL
         );
 
         CREATE TABLE IF NOT EXISTS sico_municipality_weekly (
@@ -104,10 +119,28 @@ def init_schema(conn: sqlite3.Connection) -> None:
             grid_elev_m REAL,
             tmin_c REAL,
             tmax_c REAL,
+            tmean_c REAL,
             tapp_min_c REAL,
+            tapp_mean_c REAL,
             precip_mm REAL,
             wind_max_kmh REAL,
             rh_max_pct REAL,
+            rh_mean_pct REAL,
+            solar_mj REAL,
+            pressure_hpa REAL,
+            abs_humidity_gm3 REAL,
+            is_forecast INTEGER DEFAULT 0,
+            PRIMARY KEY (anchor, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS air_quality_daily (
+            anchor TEXT NOT NULL,
+            date TEXT NOT NULL,
+            pm25_mean REAL,
+            pm25_max REAL,
+            pm10_mean REAL,
+            no2_mean REAL,
+            o3_max REAL,
             is_forecast INTEGER DEFAULT 0,
             PRIMARY KEY (anchor, date)
         );
@@ -119,7 +152,17 @@ def init_schema(conn: sqlite3.Connection) -> None:
             csp_flu REAL,
             ili_equiv_index REAL,
             ed_resp_pct REAL,
+            ed_episodes REAL,
+            ed_wait_min REAL,
             PRIMARY KEY (region, date)
+        );
+
+        CREATE TABLE IF NOT EXISTS virology_national_weekly (
+            year_week TEXT PRIMARY KEY,
+            flu_pos_pct REAL,
+            rsv_pos_pct REAL,
+            covid_pos_pct REAL,
+            composite_viral_pct REAL
         );
 
         CREATE TABLE IF NOT EXISTS forecast_ledger (
@@ -155,9 +198,29 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_sico_uls_date ON sico_uls_daily(date);
         CREATE INDEX IF NOT EXISTS idx_sico_dist_date ON sico_district_daily(date);
         CREATE INDEX IF NOT EXISTS idx_weather_date ON synoptic_weather_daily(date);
+        CREATE INDEX IF NOT EXISTS idx_aq_date ON air_quality_daily(date);
         """
     )
-    # Migrate older forecast_ledger schema if pred_artic column missing
+    _ensure_columns(
+        conn,
+        "synoptic_weather_daily",
+        [
+            ("tmean_c", "REAL"),
+            ("tapp_mean_c", "REAL"),
+            ("rh_mean_pct", "REAL"),
+            ("solar_mj", "REAL"),
+            ("pressure_hpa", "REAL"),
+            ("abs_humidity_gm3", "REAL"),
+        ],
+    )
+    _ensure_columns(
+        conn,
+        "sns_flu_regional_daily",
+        [
+            ("ed_episodes", "REAL"),
+            ("ed_wait_min", "REAL"),
+        ],
+    )
     cols = {r["name"] for r in conn.execute("PRAGMA table_info(forecast_ledger)").fetchall()}
     if "pred_artic" not in cols:
         conn.execute("DROP TABLE forecast_ledger")
@@ -200,11 +263,14 @@ def get_db_summary(conn: sqlite3.Connection) -> Dict[str, Any]:
     for name, q in [
         ("sico_uls", "SELECT COUNT(*) AS n, COUNT(DISTINCT uls) AS n_units, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_uls_daily"),
         ("sico_districts", "SELECT COUNT(*) AS n, COUNT(DISTINCT district) AS n_units, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_district_daily"),
+        ("sico_causes", "SELECT COUNT(*) AS n, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_national_causes_daily"),
         ("sico_concelhos_weekly", "SELECT COUNT(*) AS n, COUNT(DISTINCT municipality) AS n_units FROM sico_municipality_weekly"),
         ("ipma_stations", "SELECT COUNT(*) AS n, MAX(observed_at) AS latest FROM ipma_stations_live"),
         ("ipma_warnings", "SELECT COUNT(*) AS n FROM ipma_warnings_live WHERE level IN ('yellow', 'orange', 'red')"),
         ("synoptic_weather", "SELECT COUNT(*) AS n, COUNT(DISTINCT anchor) AS n_units, MIN(date) AS dmin, MAX(date) AS dmax FROM synoptic_weather_daily"),
+        ("air_quality", "SELECT COUNT(*) AS n, COUNT(DISTINCT anchor) AS n_units, MIN(date) AS dmin, MAX(date) AS dmax FROM air_quality_daily"),
         ("sns_flu", "SELECT COUNT(*) AS n, COUNT(DISTINCT region) AS n_units, MAX(date) AS dmax FROM sns_flu_regional_daily"),
+        ("virology_weekly", "SELECT COUNT(*) AS n, MIN(year_week) AS wmin, MAX(year_week) AS wmax FROM virology_national_weekly"),
         ("improvement_runs", "SELECT COUNT(*) AS n FROM self_improvement_runs"),
     ]:
         row = conn.execute(q).fetchone()

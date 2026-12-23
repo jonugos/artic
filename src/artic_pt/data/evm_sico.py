@@ -197,14 +197,45 @@ def sync_evm_sico(conn: sqlite3.Connection, start_year: int = 2014) -> Dict[str,
         "INSERT OR REPLACE INTO sico_municipality_weekly(municipality, year_week, deaths) VALUES (?, ?, ?)",
         mun_rows,
     )
+
+    # 5. Daily National Natural vs External Causes (2014 - 2026)
+    cause_rows = []
+    try:
+        c_blocks = _extract_evm_year_blocks("/table?t=causas&s=0")
+        for yr, data in c_blocks:
+            if yr < start_year or len(data) < 4:
+                continue
+            for mmdd, d_nat, d_ext, d_inv in zip(data[0], data[1], data[2], data[3]):
+                iso = _parse_mmdd(mmdd, yr)
+                if not iso or d_nat is None:
+                    continue
+                vn = float(d_nat or 0.0)
+                ve = float(d_ext or 0.0)
+                vi = float(d_inv or 0.0)
+                tot = vn + ve + vi
+                share = round(vn / tot, 4) if tot > 0 else None
+                cause_rows.append((iso, vn, ve, vi, share))
+        if cause_rows:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO sico_national_causes_daily(
+                    date, deaths_natural, deaths_external, deaths_investigation, natural_share
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                cause_rows,
+            )
+    except Exception as exc:
+        logger.warning("eVM causas sync skipped: %s", exc)
+
     conn.commit()
     set_meta(conn, "evm_sico_last_sync", utc_now_iso())
     logger.info(
-        "Synced eVM/SICO: %d ULS daily rows, %d District daily rows, %d age rows, %d weekly mun rows.",
+        "Synced eVM/SICO: %d ULS daily rows, %d District daily rows, %d age rows, %d weekly mun rows, %d cause rows.",
         len(uls_rows),
         len(dist_rows),
         len(age_rows),
         len(mun_rows),
+        len(cause_rows),
     )
     return {
         "status": "ok",
@@ -212,4 +243,5 @@ def sync_evm_sico(conn: sqlite3.Connection, start_year: int = 2014) -> Dict[str,
         "district_daily_rows": len(dist_rows),
         "age_daily_rows": len(age_rows),
         "municipality_weekly_rows": len(mun_rows),
+        "cause_daily_rows": len(cause_rows),
     }

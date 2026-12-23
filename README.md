@@ -19,15 +19,17 @@ O **ARTIC** introduz o indice composto **`ARTIC` (`0 - 100`)**, desenvolvido esp
 
 ## Fontes de Dados Abertas (100% Gratuitas, sem API Keys)
 
-1. **DGS eVM / SICO (`evm.min-saude.pt`)**: Mortalidade diaria real por ACeS/CS (agregada nas 41 ULS/SRS), por Distrito, por Grupo Etario e semanal por Concelho (`2017 - presente`).
+1. **DGS eVM / SICO (`evm.min-saude.pt`)**: Mortalidade diaria real por ACeS/CS (agregada nas 41 ULS/SRS), por Distrito, por Grupo Etario, por Causa de Morte (`Morte natural` vs `Causa externa`) e semanal por Concelho (`2014 - presente`).
 2. **IPMA Open Data (`api.ipma.pt/open-data/`)**: Observacoes horarias em tempo real da rede fisica nacional de estacoes meteorologicas e avisos meteorologicos oficiais por distrito.
-3. **Open-Meteo (`archive-api.open-meteo.com` & `api.open-meteo.com`)**: Historico diario (`2016 - presente`) e previsao meteorologica a 14 dias em 22 ancoras sinoticas nacionais.
-4. **Portal da Transparencia do SNS (`transparencia.sns.gov.pt`)**: Atividade gripal diaria nos Cuidados de Saude Primarios (`atendimentos-nos-csp-gripe`) e urgencias hospitalares (`atividade-sindrome-gripal-csh`).
+3. **Open-Meteo (`archive-api.open-meteo.com` & `api.open-meteo.com`)**: Historico diario (`2013 - presente`) e previsao a 14 dias de 11 variaveis biometeorologicas (`Tmin`, `Tmax`, `Tmean`, `Tapp`, precipitacao, vento, humidade relativa/absoluta, radiacao solar e pressao) em 22 ancoras sinoticas nacionais.
+4. **CAMS / Open-Meteo Air Quality (`air-quality-api.open-meteo.com`)**: Qualidade do ar diaria (`PM2.5`, `PM10`, `NO2`, `O3`, `2014 - +5d`) em 9 ancoras atmosfericas nacionais.
+5. **Portal da Transparencia do SNS (`transparencia.sns.gov.pt`)**: Atividade gripal diaria nos Cuidados de Saude Primarios (`atendimentos-nos-csp-gripe`) e serie integral 24/7 de urgencias hospitalares (`atividade-sindrome-gripal-csh`, `2016 - presente`).
+6. **ECDC ERVISS (`EU-ECDC/Respiratory_viruses_weekly_data`)**: Positividade laboratorial semanal em Portugal para Influenza, VSR (RSV) e SARS-CoV-2 (`2022 - presente`).
 
-## Motor Autonomo Champion-Challenger
+## Motor Autonomo Champion-Challenger (v3.0)
 
 - **Janela de Inverno:** 1 de dezembro a 31 de marco (sem datas anteriores a 1 de dezembro na linha temporal nem no historico multi-inverno).
-- **Auto-Melhoria Continua:** Avalia cronologicamente fora da amostra (`2023 - 2026`) o modelo `Mechanistic-DLNM` contra um modelo `Adaptive-Hybrid (DLNM + LightGBM residual + vies EWMA IPMA)`, promovendo o hibrido apenas nas ULS onde o RMSE out-of-sample melhora efetivamente.
+- **Auto-Melhoria Continua (5 Ciclos Nested-CV):** Seleciona estritamente em validacao interna cronologica (`2021 - 2023`, zero leakage no teste `2023 - 2026`) entre `DLNM Aditivo`, `DLNM Log-Poisson Multiplicativo`, `Serfling-NullGate` e `Hybrid-v3.0 (DLNM + AR + LightGBM)` com splines suaves de lag `(0, 2, 6, 13, 21)`, 3a harmonica + kernel de Natal/Ano Novo e 4 pilares causais (`Frio`, `Fenomenos`, `Poluicao PM2.5/NO2`, `Gripe/ED/ERVISS`).
 - **Consulta Rapida A-Z:** Todas as listas (41 ULS/SRS, Concelhos, Estacoes IPMA e Avisos IPMA) estao organizadas por ordem alfabetica portuguesa (`A-Z`).
 
 ## Execucao Rapida

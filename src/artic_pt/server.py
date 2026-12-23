@@ -20,7 +20,9 @@ from artic_pt.config import (
     WEB_DIR,
     pt_sort_key,
 )
+from artic_pt.data.air_quality import sync_air_quality
 from artic_pt.data.db import assign_winter_season, get_connection, get_db_summary, get_meta
+from artic_pt.data.erviss_virology import sync_erviss_virology
 from artic_pt.data.evm_sico import sync_evm_sico
 from artic_pt.data.ipma_live import sync_ipma_live
 from artic_pt.data.sns_api import sync_sns_national
@@ -58,6 +60,8 @@ def _run_full_sync_blocking() -> Dict[str, Any]:
         r_ipma = sync_ipma_live(conn)
         r_sico = sync_evm_sico(conn)
         r_w = sync_national_weather(conn)
+        r_aq = sync_air_quality(conn)
+        r_ev = sync_erviss_virology(conn)
         r_sns = sync_sns_national(conn)
         r_cc = run_champion_challenger_cycle(
             conn=conn,
@@ -67,10 +71,14 @@ def _run_full_sync_blocking() -> Dict[str, Any]:
             recency_half_life_yr=4.5,
             include_dow=True,
             tune_ar_cv=True,
+            use_v3_calendar=True,
+            use_smooth_splines=True,
+            use_multihazard_v3=True,
+            tune_link_and_null_cv=True,
             enable_hybrid_lgbm=True,
             use_ipma_bias=True,
         )
-        return {"ipma": r_ipma, "sico": r_sico, "weather": r_w, "sns": r_sns, "champion": r_cc}
+        return {"ipma": r_ipma, "sico": r_sico, "weather": r_w, "air_quality": r_aq, "erviss": r_ev, "sns": r_sns, "champion": r_cc}
     finally:
         conn.close()
 
@@ -471,6 +479,7 @@ def _assemble_region_dossier(state: Dict[str, Any], lvl: str, region_id: str, re
         "win_dates": state["win_dates"],
         "meta": meta,
         "champion_model": reg["champion_model"],
+        "link_mode": reg.get("link_mode", "additive"),
         "tuned_lambda": reg.get("tuned_lambda", 12.0),
         "tuned_ar_alpha": reg.get("tuned_ar_alpha", 0.0),
         "tuned_lgbm_weight": reg.get("tuned_lgbm_weight", 0.0),

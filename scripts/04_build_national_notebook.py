@@ -24,7 +24,7 @@ CELL_SPECS = [
         "# ARTIC - Benchmark Nacional de Risco Térmico e Impacto Climático (41 ULS/SRS)\n\n"
         "Este notebook documenta e audita de forma reprodutivel o pipeline nacional de vigilancia e previsao de risco crio-meteorologico em Portugal (**Indice ARTIC, escala 0 - 100**), "
         "cobrindo **todas as 41 Regioes de Saude (39 ULS do Continente + SRS Acores + SESARAM Madeira)**, **20 Distritos/RA** e **308 Concelhos CAOP 2025**.\n\n"
-        "- **Fontes de Dados Abertas (100% gratuitas):** DGS eVM/SICO (2017 - 2026), IPMA Open Data (estacoes fisicas horarias e avisos), Open-Meteo (grelha sinotica 2016 - +14d) e Portal da Transparencia SNS (gripe regional CSP/CSH).\n"
+        "- **Fontes de Dados Abertas (100% gratuitas):** DGS eVM/SICO (2014 - 2026, incluindo causas naturais), IPMA Open Data (estacoes fisicas horarias e avisos), Open-Meteo (11 variaveis biometeorologicas 2013 - +14d), CAMS/Open-Meteo Air Quality (PM2.5/NO2 2014 - +5d), Portal da Transparencia SNS (urgencia hospitalar 24/7 CSH + CSP) e ECDC ERVISS (virologia laboratorial Gripe/VSR/SARS-CoV-2).\n"
         "- **Janela de Inverno:** 1 de dezembro a 31 de marco (sem datas anteriores a 1 de dezembro).\n"
         "- **Validacao:** Split cronologico rigoroso (treino `< 2023-11-01`, teste out-of-sample em invernos `2023 - 2026`).\n"
         "- **Autor:** João Rocha Gomes",
@@ -127,7 +127,7 @@ print("Resumo do Vies IPMA (C):", bdf["bias_c"].describe().round(2).to_dict())
     (
         "markdown",
         "## Conclusao\n\n"
-        "1. **Cobertura Nacional Integral:** Todas as 41 ULS/SRS, 20 Distritos/RA e 308 Concelhos sao modelados com dados oficiais reais (eVM/SICO, IPMA, Open-Meteo, SNS).\n"
+        "1. **Cobertura Nacional Integral:** Todas as 41 ULS/SRS, 20 Distritos/RA e 308 Concelhos sao modelados com dados oficiais reais (eVM/SICO, IPMA, Open-Meteo, CAMS AQ, SNS 24/7 CSH/CSP, ECDC ERVISS).\n"
         "2. **Indice Proprio ARTIC (0 - 100):** Escala operacional continua e multidimensional adaptada as caracteristicas climaticas e demograficas de cada regiao.\n"
         "3. **Rigor Out-of-Sample:** A arquitetura Champion-Challenger valida cronologicamente cada ciclo contra obitos observados e promove apenas modelos com ganho real de RMSE.\n\n"
         "*Autor: João Rocha Gomes*",

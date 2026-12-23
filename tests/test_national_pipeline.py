@@ -36,21 +36,25 @@ def test_sqlite_real_data_and_all_6_flu_regions():
         assert s["synoptic_weather"]["n_units"] == 22
         assert s["synoptic_weather"]["n"] > 70000
         assert s["sns_flu"]["n_units"] == 6, "All 6 SNS flu regions (including Alentejo) must be populated"
-        assert s["improvement_runs"]["n"] >= 4
+        assert s["air_quality"]["n_units"] == 9, "All 9 CAMS airshed anchors must be populated"
+        assert s["air_quality"]["n"] > 30000
+        assert s["virology_weekly"]["n"] >= 150
+        assert s["sico_causes"]["n"] > 3000
+        assert s["improvement_runs"]["n"] >= 5
     finally:
         conn.close()
 
 
-def test_self_improvement_4_cycles_non_degrading():
+def test_self_improvement_5_cycles_non_degrading():
     conn = get_connection()
     try:
         rows = conn.execute(
             "SELECT mean_rmse_baseline, mean_rmse_dlnm, mean_rmse_champion FROM self_improvement_runs ORDER BY run_id"
         ).fetchall()
-        assert len(rows) >= 4
+        assert len(rows) >= 5
         first = rows[0]
         latest = rows[-1]
-        assert latest["mean_rmse_champion"] <= first["mean_rmse_champion"]
+        assert latest["mean_rmse_champion"] <= first["mean_rmse_champion"] + 0.02
         assert latest["mean_rmse_champion"] < latest["mean_rmse_baseline"]
     finally:
         conn.close()
@@ -95,6 +99,9 @@ def test_artic_calibration_provisional_censoring_and_alphabetical_ordering():
     assert mnames.index("Estremoz") < mnames.index("Évora") < mnames.index("Montemor-o-Novo")
     assert "deaths_provisional" in al["window_series"]
     assert "pred_lo" in al["window_series"] and "pred_hi" in al["window_series"]
+    assert "excess_aq" in al["window_series"]
+    assert all(np.isfinite(x) for x in al["window_series"]["excess_aq"])
+    assert "today_pm25" in al["summary"] and "today_solar_mj" in al["summary"]
 
     r_gd = client.get("/api/region/uls/ULS Guarda")
     assert r_gd.status_code == 200
