@@ -78,6 +78,14 @@ def init_schema(conn: sqlite3.Connection) -> None:
             natural_share REAL
         );
 
+        CREATE TABLE IF NOT EXISTS sico_national_place_daily (
+            date TEXT PRIMARY KEY,
+            deaths_hospital REAL,
+            deaths_home REAL,
+            deaths_other_erpi REAL,
+            vulnerable_place_share REAL
+        );
+
         CREATE TABLE IF NOT EXISTS sico_municipality_weekly (
             municipality TEXT NOT NULL,
             year_week TEXT NOT NULL,
@@ -264,6 +272,7 @@ def get_db_summary(conn: sqlite3.Connection) -> Dict[str, Any]:
         ("sico_uls", "SELECT COUNT(*) AS n, COUNT(DISTINCT uls) AS n_units, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_uls_daily"),
         ("sico_districts", "SELECT COUNT(*) AS n, COUNT(DISTINCT district) AS n_units, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_district_daily"),
         ("sico_causes", "SELECT COUNT(*) AS n, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_national_causes_daily"),
+        ("sico_places", "SELECT COUNT(*) AS n, MIN(date) AS dmin, MAX(date) AS dmax FROM sico_national_place_daily"),
         ("sico_concelhos_weekly", "SELECT COUNT(*) AS n, COUNT(DISTINCT municipality) AS n_units FROM sico_municipality_weekly"),
         ("ipma_stations", "SELECT COUNT(*) AS n, MAX(observed_at) AS latest FROM ipma_stations_live"),
         ("ipma_warnings", "SELECT COUNT(*) AS n FROM ipma_warnings_live WHERE level IN ('yellow', 'orange', 'red')"),

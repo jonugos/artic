@@ -227,15 +227,46 @@ def sync_evm_sico(conn: sqlite3.Connection, start_year: int = 2014) -> Dict[str,
     except Exception as exc:
         logger.warning("eVM causas sync skipped: %s", exc)
 
+    # 6. Daily National Place of Death (Hospital vs Home vs Other/ERPI, 2014 - 2026)
+    place_rows = []
+    try:
+        p_blocks = _extract_evm_year_blocks("/table?t=local&s=0")
+        for yr, data in p_blocks:
+            if yr < start_year or len(data) < 5:
+                continue
+            for mmdd, d_unk, d_hosp, d_home, d_erpi in zip(data[0], data[1], data[2], data[3], data[4]):
+                iso = _parse_mmdd(mmdd, yr)
+                if not iso or (d_hosp is None and d_home is None):
+                    continue
+                vu = float(d_unk or 0.0)
+                vh = float(d_hosp or 0.0)
+                vhome = float(d_home or 0.0)
+                verpi = float(d_erpi or 0.0)
+                tot = vu + vh + vhome + verpi
+                v_share = round((vhome + verpi) / tot, 4) if tot > 0 else None
+                place_rows.append((iso, vh, vhome, verpi, v_share))
+        if place_rows:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO sico_national_place_daily(
+                    date, deaths_hospital, deaths_home, deaths_other_erpi, vulnerable_place_share
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                place_rows,
+            )
+    except Exception as exc:
+        logger.warning("eVM local/place sync skipped: %s", exc)
+
     conn.commit()
     set_meta(conn, "evm_sico_last_sync", utc_now_iso())
     logger.info(
-        "Synced eVM/SICO: %d ULS daily rows, %d District daily rows, %d age rows, %d weekly mun rows, %d cause rows.",
+        "Synced eVM/SICO: %d ULS daily rows, %d District daily rows, %d age rows, %d weekly mun rows, %d cause rows, %d place rows.",
         len(uls_rows),
         len(dist_rows),
         len(age_rows),
         len(mun_rows),
         len(cause_rows),
+        len(place_rows),
     )
     return {
         "status": "ok",
@@ -244,4 +275,5 @@ def sync_evm_sico(conn: sqlite3.Connection, start_year: int = 2014) -> Dict[str,
         "age_daily_rows": len(age_rows),
         "municipality_weekly_rows": len(mun_rows),
         "cause_daily_rows": len(cause_rows),
+        "place_daily_rows": len(place_rows),
     }

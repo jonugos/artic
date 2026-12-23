@@ -40,6 +40,7 @@ def test_sqlite_real_data_and_all_6_flu_regions():
         assert s["air_quality"]["n"] > 30000
         assert s["virology_weekly"]["n"] >= 150
         assert s["sico_causes"]["n"] > 3000
+        assert s["sico_places"]["n"] > 3000
         assert s["improvement_runs"]["n"] >= 5
     finally:
         conn.close()
@@ -102,6 +103,8 @@ def test_artic_calibration_provisional_censoring_and_alphabetical_ordering():
     assert "excess_aq" in al["window_series"]
     assert all(np.isfinite(x) for x in al["window_series"]["excess_aq"])
     assert "today_pm25" in al["summary"] and "today_solar_mj" in al["summary"]
+    for k in ("today_artic_65p", "today_artic_cr", "today_artic_frio", "today_prob_exc15_pct"):
+        assert k in al["summary"] and np.isfinite(al["summary"][k])
 
     r_gd = client.get("/api/region/uls/ULS Guarda")
     assert r_gd.status_code == 200

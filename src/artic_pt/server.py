@@ -126,7 +126,13 @@ def _build_comunicado_text(
     region_name: str, level_label: str, summary: Dict[str, Any], active_warnings: List[Dict[str, Any]]
 ) -> str:
     artic_now = summary.get("today_artic", 0.0)
+    artic_65 = summary.get("today_artic_65p", artic_now)
+    artic_cr = summary.get("today_artic_cr", artic_now)
+    artic_frio = summary.get("today_artic_frio", 0.0)
+    prob15 = summary.get("today_prob_exc15_pct", 0.0)
     artic_9d = summary.get("peak_artic_9d", 0.0)
+    artic_65_9d = summary.get("peak_artic_65p_9d", artic_9d)
+    artic_frio_9d = summary.get("peak_artic_frio_9d", artic_frio)
     artic_14d = summary.get("peak_artic_14d", 0.0)
     peak_dt = summary.get("peak_date_14d", "")
     tmin = summary.get("today_tmin_c", 0.0)
@@ -158,7 +164,8 @@ def _build_comunicado_text(
     return (
         f"COMUNICADO TECNICO DE VIGILANCIA CRIO-METEOROLOGICA - {region_name.upper()}\n"
         f"Estado de Risco (ARTIC): {level_label}\n"
-        f"Indice ARTIC Hoje: {artic_now:.1f} / 100 | Pico 9 dias: {artic_9d:.1f} | Pico 14 dias: {artic_14d:.1f} (previsto em {peak_dt})\n"
+        f"Indice ARTIC Global Hoje: {artic_now:.1f} / 100 | Pico 9d: {artic_9d:.1f} | Pico 14d: {artic_14d:.1f} (previsto em {peak_dt})\n"
+        f"Estratos Especificos: Idosos 65+ {artic_65:.1f} (Pico 9d: {artic_65_9d:.1f}) | Cardiorresp./Natural {artic_cr:.1f} | Frio Puro 9d {artic_frio_9d:.1f} | Prob. Excesso >=15%: {prob15:.0f}%\n"
         f"Condicoes Meteorologicas: Tmin {tmin:.1f} C | Sensacao Termica {tapp:.1f} C | Fenomeno: {phen}\n"
         f"Avisos IPMA na Area: {warn_txt}\n\n"
         f"Recomendacao Operacional:\n{rec}\n\n"

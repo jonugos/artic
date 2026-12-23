@@ -1,11 +1,7 @@
-"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v3.1.
+"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.0.
 
 Strictly zero-leakage nested chronological CV:
-- Rolling 4-Winter Expanding Inner CV (414 OOF winter days strictly < 2023-11-01):
-    Fold 1: tr < 2018-11-01 -> val 2018-12-01..2019-03-31
-    Fold 2: tr < 2019-11-01 -> val 2019-12-01..2020-03-31
-    Fold 3: tr < 2021-11-01 -> val 2021-12-01..2022-03-31 (non-COVID)
-    Fold 4: tr < 2022-11-01 -> val 2022-12-01..2023-03-31
+- Rolling 4-Winter Expanding Inner CV (414 OOF winter days strictly < 2023-11-01)
 - Outer Train: < 2023-11-01
 - Outer Test:  2023-12-01 .. latest consolidated SICO (NEVER touched for model selection!)
 - Pre-2016 Holdout: train strictly on 2016-11..2023-10, test backward on 2014-12..2016-03.
@@ -19,7 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
-from sklearn.metrics import roc_auc_score
+from sklearn.metrics import brier_score_loss, roc_auc_score
 
 from artic_pt.config import DATA_CACHE_DIR, MACRO_TO_SNS_FLU_REGION, pt_sort_key
 from artic_pt.data.db import get_connection, set_meta, utc_now_iso
@@ -29,8 +25,9 @@ from artic_pt.models.national_dlnm import (
     compute_ipma_station_bias,
     compute_national_models,
     detect_provisional_sico_mask,
-    downscale_point_weather,
+    downscale_region_elderly_exposure,
     fit_mainland_national_prior,
+    fit_national_holiday_eb_rel,
     fit_serfling_and_dlnm,
     load_air_quality_pivots,
     load_national_metadata,
@@ -200,6 +197,14 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
     tr_period = (dt >= pd.Timestamp("2016-11-01")) & (dt < pd.Timestamp("2023-11-01"))
     te_period = (dt >= pd.Timestamp("2014-12-01")) & (dt <= pd.Timestamp("2016-03-31")) & is_winter
 
+    muns_by_uls: Dict[str, List[Dict[str, Any]]] = {}
+    for m in meta["municipalities_308"]:
+        muns_by_uls.setdefault(m["uls"], []).append(m)
+    mun_cache: Dict[str, Dict[str, np.ndarray]] = {}
+
+    nat_hol_pre16 = fit_national_holiday_eb_rel(
+        dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg, train_mask=tr_period
+    )
     nat_prior_pre16 = fit_mainland_national_prior(
         dates=dates,
         uls_piv=uls_piv,
@@ -227,7 +232,17 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
             continue
         macro = u["macro_region"]
         resp_d = resp_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), resp_by_reg["Nacional"])
-        w = downscale_point_weather(u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=0.0, aq_pivots=aq_pivots)
+        w = downscale_region_elderly_exposure(
+            muns_by_uls.get(uid, []),
+            u["lat"],
+            u["lon"],
+            u["elev_m"],
+            weather_pivots,
+            bias_c=0.0,
+            aq_pivots=aq_pivots,
+            use_elderly_weights=True,
+            mun_weather_cache=mun_cache,
+        )
         up = per_uls_params.get(uid, {})
         fit = fit_serfling_and_dlnm(
             dates,
@@ -246,6 +261,9 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
             use_multihazard_v3=bool(up.get("use_multihazard_v3", True)),
             prior_weight=0.0 if is_island else float(up.get("prior_weight", 0.0)),
             national_prior_rel=nat_prior_pre16,
+            nat_hol_rel=nat_hol_pre16,
+            is_island=is_island,
+            compute_multistrata=False,
         )
         y_te = deaths_arr[te_m]
         r_bases.append(_rmse(y_te, fit["baseline"][te_m]))
@@ -278,7 +296,6 @@ def _get_inner_folds(dt: pd.DatetimeIndex, is_winter: np.ndarray, not_covid: np.
                 (dt >= pd.Timestamp("2021-12-01")) & (dt < pd.Timestamp("2023-11-01")) & is_winter & not_covid,
             )
         ]
-    # Rolling 4-winter expanding walk-forward inner CV (414 OOF winter days, strictly < 2023-11-01)
     return [
         (dt < pd.Timestamp("2018-11-01"), (dt >= pd.Timestamp("2018-12-01")) & (dt <= pd.Timestamp("2019-03-31")) & is_winter & not_covid),
         (dt < pd.Timestamp("2019-11-01"), (dt >= pd.Timestamp("2019-12-01")) & (dt <= pd.Timestamp("2020-03-31")) & is_winter & not_covid),
@@ -298,6 +315,7 @@ def run_champion_challenger_cycle(
     use_v3_calendar: bool = True,
     use_smooth_splines: bool = True,
     use_multihazard_v3: bool = True,
+    use_elderly_exposure: bool = True,
     cv_mode: str = "rolling_4winter",
     enable_eb_pooling: bool = True,
     enable_hybrid_lgbm: bool = True,
@@ -328,7 +346,11 @@ def run_champion_challenger_cycle(
         for c_start, c_end in COVID_EXCLUDE_WINDOWS:
             not_covid &= ~((dt >= pd.Timestamp(c_start)) & (dt <= pd.Timestamp(c_end)))
 
-        # Strictly chronological splits (ZERO outer_test leakage!)
+        muns_by_uls: Dict[str, List[Dict[str, Any]]] = {}
+        for m in meta["municipalities_308"]:
+            muns_by_uls.setdefault(m["uls"], []).append(m)
+        mun_cache: Dict[str, Dict[str, np.ndarray]] = {}
+
         inner_folds = _get_inner_folds(dt, is_winter, not_covid, cv_mode=cv_mode)
         outer_tr_period = dt < pd.Timestamp("2023-11-01")
         outer_te_period = (dt >= pd.Timestamp("2023-12-01")) & is_winter & (~provisional_mask)
@@ -341,7 +363,26 @@ def run_champion_challenger_cycle(
         prior_grid_mainland = [0.0, 0.25, 0.50, 0.70] if enable_eb_pooling else [0.0]
         lgbm_grid = [0.15, 0.25] if enable_hybrid_lgbm else []
 
-        # Precompute Mainland National pooled prior ONCE per fold + ONCE for outer_tr (zero leakage!)
+        # Precompute strictly in-fold national holiday EB & national pooled priors (ZERO leakage!)
+        nat_hol_by_fold: List[Optional[np.ndarray]] = []
+        for tr_p, _ in inner_folds:
+            nat_hol_by_fold.append(
+                fit_national_holiday_eb_rel(
+                    dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg,
+                    tr_p & (~provisional_mask), provisional_mask,
+                )
+                if use_v3_calendar
+                else None
+            )
+        nat_hol_outer = (
+            fit_national_holiday_eb_rel(
+                dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg,
+                outer_tr_period & (~provisional_mask), provisional_mask,
+            )
+            if use_v3_calendar
+            else None
+        )
+
         nat_prior_by_fold: List[Optional[Dict[str, np.ndarray]]] = []
         if enable_eb_pooling:
             for tr_p, _ in inner_folds:
@@ -380,6 +421,10 @@ def run_champion_challenger_cycle(
         rmse_base_list: List[float] = []
         rmse_dlnm_list: List[float] = []
         rmse_champ_list: List[float] = []
+        rmse_3d_base_list: List[float] = []
+        rmse_3d_champ_list: List[float] = []
+        pois_floor_list: List[float] = []
+        brier_list: List[float] = []
         per_uls_params: Dict[str, Dict[str, Any]] = {}
         hybrid_full_residuals: Dict[str, np.ndarray] = {}
         per_uls_report: Dict[str, Dict[str, Any]] = {}
@@ -403,11 +448,19 @@ def run_champion_challenger_cycle(
             resp_d = resp_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), resp_by_reg["Nacional"])
             flu_arr = resp_d["ili"]
             bias_c = ipma_bias.get(uid, 0.0)
-            w = downscale_point_weather(
-                u["lat"], u["lon"], u["elev_m"], weather_pivots, bias_c=bias_c, aq_pivots=aq_pivots
+            w = downscale_region_elderly_exposure(
+                muns_by_uls.get(uid, []),
+                u["lat"],
+                u["lon"],
+                u["elev_m"],
+                weather_pivots,
+                bias_c=bias_c,
+                aq_pivots=aq_pivots,
+                use_elderly_weights=use_elderly_exposure,
+                mun_weather_cache=mun_cache,
             )
 
-            # Classic unweighted 2-harmonic Serfling benchmark on outer split for apples-to-apples skill comparison
+            # Classic unweighted 2-harmonic Serfling benchmark on outer split
             fit_classic_base = fit_serfling_and_dlnm(
                 dates,
                 deaths_arr,
@@ -423,9 +476,16 @@ def run_champion_challenger_cycle(
                 use_smooth_splines=False,
                 use_multihazard_v3=False,
                 null_model=True,
+                compute_multistrata=False,
             )
             y_ote = deaths_arr[ote_mask]
-            r_base = _rmse(y_ote, fit_classic_base["baseline"][ote_mask])
+            b_ote = fit_classic_base["baseline"][ote_mask]
+            r_base = _rmse(y_ote, b_ote)
+            pois_floor_list.append(math.sqrt(max(float(np.mean(y_ote)), 0.5)))
+
+            y3_all = pd.Series(deaths_arr).rolling(3, min_periods=1).mean().to_numpy()
+            b3_all = pd.Series(fit_classic_base["baseline"]).rolling(3, min_periods=1).mean().to_numpy()
+            r3_base = _rmse(y3_all[ote_mask], b3_all[ote_mask])
 
             # Step A: Fast Precomputed Multi-Winter Inner CV (ZERO outer_test leakage!)
             prior_grid = [0.0] if is_island else prior_grid_mainland
@@ -448,6 +508,8 @@ def run_champion_challenger_cycle(
                         use_v3_calendar=use_v3_calendar,
                         use_smooth_splines=use_smooth_splines,
                         use_multihazard_v3=use_multihazard_v3,
+                        nat_hol_rel=nat_hol_by_fold[f_idx],
+                        is_island=is_island,
                     )
                     fold_pre_list.append((f_idx, pre_f))
                     fold_val_masks.append(va_m)
@@ -458,7 +520,6 @@ def run_champion_challenger_cycle(
             best_oof_preds_by_fold: List[np.ndarray] = []
 
             if fold_pre_list:
-                # Solve NNLS ONCE per (fold, lambda)
                 sol_cache: Dict[Tuple[int, float], np.ndarray] = {}
                 for k_i, (f_idx, pre_f) in enumerate(fold_pre_list):
                     for cand_lam in lambda_grid:
@@ -472,7 +533,6 @@ def run_champion_challenger_cycle(
 
                 for cand_lam in lambda_grid:
                     for cand_pw in prior_grid:
-                        # Build base_dlnm per fold and precompute unit causal AR offset (ar_alpha=1.0)
                         fold_pb_list = []
                         fold_ar1_list = []
                         for k_i, (f_idx, pre_f) in enumerate(fold_pre_list):
@@ -483,7 +543,7 @@ def run_champion_challenger_cycle(
                                 blend_exc = (1.0 - cand_pw) * loc_exc + cand_pw * (nat_tot_rel * pre_f["baseline"])
                             else:
                                 blend_exc = loc_exc
-                            pb = np.maximum(0.1, pre_f["baseline_cal"] + blend_exc)
+                            pb = np.maximum(0.1, pre_f["baseline_structural"] + blend_exc)
                             fold_pb_list.append(pb)
                             if tune_ar_cv:
                                 ar1 = _compute_causal_ar_offset(
@@ -521,6 +581,7 @@ def run_champion_challenger_cycle(
                 recency_half_life_yr=recency_half_life_yr,
                 include_dow=include_dow,
                 ar_alpha=best_ar,
+                elderly_pct=float(u.get("elderly_pct", 23.0)),
                 resp_extra=resp_d,
                 use_v3_calendar=use_v3_calendar,
                 use_smooth_splines=use_smooth_splines,
@@ -529,15 +590,19 @@ def run_champion_challenger_cycle(
                 null_model=False,
                 prior_weight=best_pw,
                 national_prior_rel=nat_prior_outer,
+                nat_hol_rel=nat_hol_outer,
+                is_island=is_island,
+                compute_multistrata=True,
             )
-            r_dlnm = _rmse(y_ote, fit_otr["pred_deaths"][ote_mask])
+            pred_ote_series = fit_otr["pred_deaths"].copy()
+            r_dlnm = _rmse(y_ote, pred_ote_series[ote_mask])
             r_champ = r_dlnm
             chosen_lgb_w = 0.0
             if best_pw > 0.0:
                 n_eb_pooled += 1
-                champ_family = "EB-DLNM-v3.1"
+                champ_family = "EB-DLNM-v4.0"
             else:
-                champ_family = "DLNM-v3.1-StateCalibrated" if best_ar > 0 else "DLNM-v3.1-AdaptiveRidge"
+                champ_family = "DLNM-v4.0-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
 
             # Step C: Multi-Winter 3-of-4 Stability-Gated LightGBM Residual Learner (ZERO outer_test peeking!)
             if enable_hybrid_lgbm and len(fold_pre_list) >= 1 and best_oof_preds_by_fold:
@@ -611,15 +676,16 @@ def run_champion_challenger_cycle(
                             n_jobs=1,
                         )
                         m_lgb_out.fit(X_res[out_res_mask], y_res_out)
-                        p_ote_hyb = np.maximum(
-                            0.1, fit_otr["pred_deaths"][ote_mask] + best_val_w * m_lgb_out.predict(X_res[ote_mask])
-                        )
-                        r_champ = _rmse(y_ote, p_ote_hyb)
+                        pred_ote_series = np.maximum(0.1, fit_otr["pred_deaths"] + best_val_w * m_lgb_out.predict(X_res))
+                        r_champ = _rmse(y_ote, pred_ote_series[ote_mask])
                         chosen_lgb_w = best_val_w
-                        champ_family = "Hybrid-v3.1 (EB-DLNM+AR+LGBM)"
+                        champ_family = "Hybrid-v4.0 (EB-DLNM+LGBM)"
                         n_promoted_hybrid += 1
 
-                        # Refit on all consolidated history for production forecasts
+                        nat_hol_prod = fit_national_holiday_eb_rel(
+                            dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg,
+                            ~provisional_mask, provisional_mask,
+                        ) if use_v3_calendar else None
                         nat_prior_prod = fit_mainland_national_prior(
                             dates=dates,
                             uls_piv=uls_piv,
@@ -651,6 +717,9 @@ def run_champion_challenger_cycle(
                             use_multihazard_v3=use_multihazard_v3,
                             prior_weight=best_pw,
                             national_prior_rel=nat_prior_prod,
+                            nat_hol_rel=nat_hol_prod,
+                            is_island=is_island,
+                            compute_multistrata=False,
                         )
                         m_lgb_full = lgb.LGBMRegressor(
                             n_estimators=55,
@@ -669,6 +738,16 @@ def run_champion_challenger_cycle(
                         m_lgb_full.fit(X_res[full_mask], deaths_arr[full_mask] - fit_full["pred_deaths"][full_mask])
                         hybrid_full_residuals[uid] = m_lgb_full.predict(X_res)
 
+            p3_all = pd.Series(pred_ote_series).rolling(3, min_periods=1).mean().to_numpy()
+            r3_champ = _rmse(y3_all[ote_mask], p3_all[ote_mask])
+
+            # Out-of-sample Brier Score on >=15% 3-day excess mortality
+            exc3_te = pd.Series(deaths_arr - fit_classic_base["baseline"]).rolling(3, center=True, min_periods=1).mean().to_numpy()
+            y15_te = ((100.0 * exc3_te[ote_mask] / np.maximum(b_ote, 0.8)) >= 15.0).astype(int)
+            p15_te = np.clip(fit_otr["prob_excess_15pct"][ote_mask] / 100.0, 0.0, 1.0)
+            brier_u = float(brier_score_loss(y15_te, p15_te))
+            brier_list.append(brier_u)
+
             skill_pct = round(100.0 * (r_base - r_champ) / max(r_base, 1e-6), 2)
             if skill_pct < 0:
                 n_negative_skill += 1
@@ -676,6 +755,8 @@ def run_champion_challenger_cycle(
             rmse_base_list.append(r_base)
             rmse_dlnm_list.append(r_dlnm)
             rmse_champ_list.append(r_champ)
+            rmse_3d_base_list.append(r3_base)
+            rmse_3d_champ_list.append(r3_champ)
             per_uls_params[uid] = {
                 "ridge_lambda": best_lam,
                 "prior_weight": best_pw,
@@ -692,6 +773,9 @@ def run_champion_challenger_cycle(
                 "rmse_baseline": round(r_base, 3),
                 "rmse_dlnm": round(r_dlnm, 3),
                 "rmse_champion": round(r_champ, 3),
+                "rmse_3d_baseline": round(r3_base, 3),
+                "rmse_3d_champion": round(r3_champ, 3),
+                "brier_15pct": round(brier_u, 4),
                 "chosen_lambda": best_lam,
                 "chosen_prior_weight": best_pw,
                 "chosen_ar_alpha": best_ar,
@@ -704,10 +788,17 @@ def run_champion_challenger_cycle(
         mean_base = float(np.mean(rmse_base_list)) if rmse_base_list else 0.0
         mean_dlnm = float(np.mean(rmse_dlnm_list)) if rmse_dlnm_list else 0.0
         mean_champ = float(np.mean(rmse_champ_list)) if rmse_champ_list else 0.0
+        mean_3d_base = float(np.mean(rmse_3d_base_list)) if rmse_3d_base_list else 0.0
+        mean_3d_champ = float(np.mean(rmse_3d_champ_list)) if rmse_3d_champ_list else 0.0
+        mean_pois = float(np.mean(pois_floor_list)) if pois_floor_list else 2.89
+        mean_brier = float(np.mean(brier_list)) if brier_list else 0.0
         skill_gain = 100.0 * (mean_base - mean_champ) / max(mean_base, 1e-6)
+        skill_gain_3d = 100.0 * (mean_3d_base - mean_3d_champ) / max(mean_3d_base, 1e-6)
+        expl_var_pct = 100.0 * (mean_base ** 2 - mean_champ ** 2) / max(mean_base ** 2 - mean_pois ** 2, 0.05)
 
         details = {
             "cv_mode": cv_mode,
+            "use_elderly_exposure": use_elderly_exposure,
             "tune_lambda_cv": tune_lambda_cv,
             "tune_ar_cv": tune_ar_cv,
             "use_v3_calendar": use_v3_calendar,
@@ -721,6 +812,12 @@ def run_champion_challenger_cycle(
             "provisional_cutoff_date": cons_cutoff,
             "n_eb_pooled_uls": n_eb_pooled,
             "n_negative_skill_uls": n_negative_skill,
+            "mean_rmse_3d_baseline": round(mean_3d_base, 4),
+            "mean_rmse_3d_champion": round(mean_3d_champ, 4),
+            "skill_gain_3d_spell_pct": round(skill_gain_3d, 2),
+            "theoretical_poisson_floor_rmse": round(mean_pois, 4),
+            "explainable_variance_captured_pct": round(expl_var_pct, 1),
+            "mean_brier_15pct": round(mean_brier, 4),
             "per_uls": per_uls_report,
         }
         conn.execute(
@@ -753,6 +850,7 @@ def run_champion_challenger_cycle(
             use_v3_calendar=use_v3_calendar,
             use_smooth_splines=use_smooth_splines,
             use_multihazard_v3=use_multihazard_v3,
+            use_elderly_exposure=use_elderly_exposure,
             per_uls_params=per_uls_params,
             hybrid_residuals=hybrid_full_residuals,
             use_ipma_bias=use_ipma_bias,
@@ -770,6 +868,12 @@ def run_champion_challenger_cycle(
             "mean_rmse_dlnm": round(mean_dlnm, 4),
             "mean_rmse_champion": round(mean_champ, 4),
             "skill_gain_vs_baseline_pct": round(skill_gain, 2),
+            "mean_rmse_3d_baseline": round(mean_3d_base, 4),
+            "mean_rmse_3d_champion": round(mean_3d_champ, 4),
+            "skill_gain_3d_spell_pct": round(skill_gain_3d, 2),
+            "theoretical_poisson_floor_rmse": round(mean_pois, 4),
+            "explainable_variance_captured_pct": round(expl_var_pct, 1),
+            "mean_brier_15pct": round(mean_brier, 4),
             "n_promoted_hybrid": n_promoted_hybrid,
             "n_eb_pooled_uls": n_eb_pooled,
             "n_negative_skill_uls": n_negative_skill,

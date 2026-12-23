@@ -760,6 +760,29 @@
           </div>
         </div>
 
+        <div class="kpi-grid" style="grid-template-columns: repeat(4, 1fr); margin-top:6px;">
+          <div class="kpi-card" style="padding:7px 8px;">
+            <div class="kpi-label" style="font-size:9.5px;">Idosos 65+</div>
+            <div class="kpi-val" style="font-size:15px;">${fmtNum(s.today_artic_65p, 1)}</div>
+            <div class="kpi-sub" style="font-size:9.5px;">Pico 9d: ${fmtNum(s.peak_artic_65p_9d, 1)}</div>
+          </div>
+          <div class="kpi-card" style="padding:7px 8px;">
+            <div class="kpi-label" style="font-size:9.5px;">Cardiorresp. C&amp;R</div>
+            <div class="kpi-val" style="font-size:15px;">${fmtNum(s.today_artic_cr, 1)}</div>
+            <div class="kpi-sub" style="font-size:9.5px;">Causas Naturais</div>
+          </div>
+          <div class="kpi-card" style="padding:7px 8px;">
+            <div class="kpi-label" style="font-size:9.5px;">Frio Puro 9d</div>
+            <div class="kpi-val" style="font-size:15px;">${fmtNum(s.today_artic_frio, 1)}</div>
+            <div class="kpi-sub" style="font-size:9.5px;">Pico 9d: ${fmtNum(s.peak_artic_frio_9d, 1)}</div>
+          </div>
+          <div class="kpi-card" style="padding:7px 8px;">
+            <div class="kpi-label" style="font-size:9.5px;">Prob. Exc. &gt;=15%</div>
+            <div class="kpi-val" style="font-size:15px;">${fmtNum(s.today_prob_exc15_pct, 0)}%</div>
+            <div class="kpi-sub" style="font-size:9.5px;">Calibrado OOF</div>
+          </div>
+        </div>
+
         <div class="subtabs">
           <button class="subtab ${STATE.dossierTab === "forecast" ? "active" : ""}" data-tab="forecast">Previsao 14d</button>
           <button class="subtab ${STATE.dossierTab === "local" ? "active" : ""}" data-tab="local">Concelhos &amp; IPMA</button>
@@ -835,10 +858,11 @@
         data: {
           labels,
           datasets: [
-            { label: "ARTIC (0-100)", data: ws.artic, borderColor: "#38bdf8", backgroundColor: "rgba(56,189,248,0.16)", fill: true, tension: 0.25, pointRadius: 1.5 },
-            { label: "Moderado (35)", data: labels.map(() => 35), borderColor: "#eab308", borderDash: [3, 3], pointRadius: 0, borderWidth: 1.1 },
-            { label: "Elevado (60)", data: labels.map(() => 60), borderColor: "#f59e0b", borderDash: [4, 4], pointRadius: 0, borderWidth: 1.3 },
-            { label: "Critico (80)", data: labels.map(() => 80), borderColor: "#ef4444", borderDash: [4, 4], pointRadius: 0, borderWidth: 1.3 },
+            { label: "ARTIC Global", data: ws.artic, borderColor: "#38bdf8", backgroundColor: "rgba(56,189,248,0.14)", fill: true, tension: 0.25, pointRadius: 1.5 },
+            { label: "ARTIC 65+", data: ws.artic_65p || [], borderColor: "#f97316", tension: 0.25, pointRadius: 0, borderWidth: 1.5, borderDash: [5, 3] },
+            { label: "ARTIC-Frio (Meteo)", data: ws.artic_frio || [], borderColor: "#a855f7", tension: 0.25, pointRadius: 0, borderWidth: 1.3 },
+            { label: "Elevado (60)", data: labels.map(() => 60), borderColor: "#f59e0b", borderDash: [4, 4], pointRadius: 0, borderWidth: 1.2 },
+            { label: "Critico (80)", data: labels.map(() => 80), borderColor: "#ef4444", borderDash: [4, 4], pointRadius: 0, borderWidth: 1.2 },
           ],
         },
         options: { ...commonOpts, scales: { ...commonOpts.scales, y: { ...commonOpts.scales.y, min: 0, max: 100 } } },
