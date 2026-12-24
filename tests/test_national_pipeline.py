@@ -67,9 +67,11 @@ def test_artic_calibration_provisional_censoring_and_alphabetical_ordering():
     # Verify calibrated ARTIC (0 - 100) spans realistic operational levels across 10 years of winter (Dec - Mar)
     win_idx = [i for i, d in enumerate(state["dates"]) if d[5:7] in ("12", "01", "02", "03")]
     win_p95_vals = [float(np.percentile([r["full_history"]["artic"][i] for i in win_idx], 95)) for r in state["uls"].values()]
+    floor_le5_pcts = [100.0 * float(np.mean([r["full_history"]["artic"][i] <= 5.0 for i in win_idx])) for r in state["uls"].values()]
     max_vals = [float(max(r["full_history"]["artic"])) for r in state["uls"].values()]
     assert float(np.median(win_p95_vals)) >= 52.0
     assert float(np.median(max_vals)) >= 80.0
+    assert float(np.median(floor_le5_pcts)) < 20.0, "Off-peak floor censoring (<=5) must remain below 20%"
 
     client = TestClient(app)
 

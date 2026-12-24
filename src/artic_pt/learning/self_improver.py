@@ -1,4 +1,4 @@
-"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.0.
+"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.1.
 
 Strictly zero-leakage nested chronological CV:
 - Rolling 4-Winter Expanding Inner CV (414 OOF winter days strictly < 2023-11-01)
@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 import lightgbm as lgb
 import numpy as np
 import pandas as pd
+from scipy.stats import pearsonr
 from sklearn.metrics import brier_score_loss, roc_auc_score
 
 from artic_pt.config import DATA_CACHE_DIR, MACRO_TO_SNS_FLU_REGION, pt_sort_key
@@ -425,6 +426,8 @@ def run_champion_challenger_cycle(
         rmse_3d_champ_list: List[float] = []
         pois_floor_list: List[float] = []
         brier_list: List[float] = []
+        offpeak_r_list: List[float] = []
+        floor_le5_list: List[float] = []
         per_uls_params: Dict[str, Dict[str, Any]] = {}
         hybrid_full_residuals: Dict[str, np.ndarray] = {}
         per_uls_report: Dict[str, Dict[str, Any]] = {}
@@ -525,7 +528,11 @@ def run_champion_challenger_cycle(
                     for cand_lam in lambda_grid:
                         sol = solve_precomputed_dlnm(pre_f, ridge_lambda=cand_lam, null_model=False)
                         sol_cache[(k_i, cand_lam)] = (
-                            sol["excess_cold"] + sol["excess_phen"] + sol["excess_aq"] + sol["excess_flu"]
+                            sol["excess_cold"]
+                            + sol["excess_phen"]
+                            + sol["excess_aq"]
+                            + sol["excess_flu"]
+                            + sol.get("mild_relief", 0.0)
                         )
 
                 y_oof_all = np.concatenate([deaths_arr[va_m] for va_m in fold_val_masks])
@@ -539,7 +546,13 @@ def run_champion_challenger_cycle(
                             loc_exc = sol_cache[(k_i, cand_lam)]
                             if cand_pw > 0.0 and nat_prior_by_fold[f_idx] is not None:
                                 np_rel = nat_prior_by_fold[f_idx]
-                                nat_tot_rel = np_rel["cold"] + np_rel["phen"] + np_rel["aq"] + np_rel["flu"]
+                                nat_tot_rel = (
+                                    np_rel["cold"]
+                                    + np_rel["phen"]
+                                    + np_rel["aq"]
+                                    + np_rel["flu"]
+                                    + np_rel.get("mild_rel", 0.0)
+                                )
                                 blend_exc = (1.0 - cand_pw) * loc_exc + cand_pw * (nat_tot_rel * pre_f["baseline"])
                             else:
                                 blend_exc = loc_exc
@@ -600,9 +613,9 @@ def run_champion_challenger_cycle(
             chosen_lgb_w = 0.0
             if best_pw > 0.0:
                 n_eb_pooled += 1
-                champ_family = "EB-DLNM-v4.0"
+                champ_family = "EB-DLNM-v4.1"
             else:
-                champ_family = "DLNM-v4.0-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
+                champ_family = "DLNM-v4.1-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
 
             # Step C: Multi-Winter 3-of-4 Stability-Gated LightGBM Residual Learner (ZERO outer_test peeking!)
             if enable_hybrid_lgbm and len(fold_pre_list) >= 1 and best_oof_preds_by_fold:
@@ -679,7 +692,7 @@ def run_champion_challenger_cycle(
                         pred_ote_series = np.maximum(0.1, fit_otr["pred_deaths"] + best_val_w * m_lgb_out.predict(X_res))
                         r_champ = _rmse(y_ote, pred_ote_series[ote_mask])
                         chosen_lgb_w = best_val_w
-                        champ_family = "Hybrid-v4.0 (EB-DLNM+LGBM)"
+                        champ_family = "Hybrid-v4.1 (EB-DLNM+LGBM)"
                         n_promoted_hybrid += 1
 
                         nat_hol_prod = fit_national_holiday_eb_rel(
@@ -741,12 +754,22 @@ def run_champion_challenger_cycle(
             p3_all = pd.Series(pred_ote_series).rolling(3, min_periods=1).mean().to_numpy()
             r3_champ = _rmse(y3_all[ote_mask], p3_all[ote_mask])
 
-            # Out-of-sample Brier Score on >=15% 3-day excess mortality
+            # Out-of-sample Brier Score on >=15% 3-day excess mortality & off-peak continuous tracking (<15%)
             exc3_te = pd.Series(deaths_arr - fit_classic_base["baseline"]).rolling(3, center=True, min_periods=1).mean().to_numpy()
-            y15_te = ((100.0 * exc3_te[ote_mask] / np.maximum(b_ote, 0.8)) >= 15.0).astype(int)
+            rel3_te = 100.0 * exc3_te / np.maximum(fit_classic_base["baseline"], 0.8)
+            y15_te = (rel3_te[ote_mask] >= 15.0).astype(int)
             p15_te = np.clip(fit_otr["prob_excess_15pct"][ote_mask] / 100.0, 0.0, 1.0)
             brier_u = float(brier_score_loss(y15_te, p15_te))
             brier_list.append(brier_u)
+
+            off_m = ote_mask & (rel3_te < 15.0)
+            if int(off_m.sum()) >= 15 and float(np.std(fit_otr["artic"][off_m])) > 1e-6:
+                offpeak_r = float(pearsonr(fit_otr["artic"][off_m], exc3_te[off_m])[0])
+            else:
+                offpeak_r = 0.0
+            floor_le5 = round(100.0 * float(np.mean(fit_otr["artic"][off_m] <= 5.0)), 1) if int(off_m.sum()) >= 10 else 0.0
+            offpeak_r_list.append(offpeak_r)
+            floor_le5_list.append(floor_le5)
 
             skill_pct = round(100.0 * (r_base - r_champ) / max(r_base, 1e-6), 2)
             if skill_pct < 0:
@@ -776,6 +799,8 @@ def run_champion_challenger_cycle(
                 "rmse_3d_baseline": round(r3_base, 3),
                 "rmse_3d_champion": round(r3_champ, 3),
                 "brier_15pct": round(brier_u, 4),
+                "offpeak_r_rel3": round(offpeak_r, 3),
+                "floor_le5_pct": floor_le5,
                 "chosen_lambda": best_lam,
                 "chosen_prior_weight": best_pw,
                 "chosen_ar_alpha": best_ar,
@@ -792,6 +817,8 @@ def run_champion_challenger_cycle(
         mean_3d_champ = float(np.mean(rmse_3d_champ_list)) if rmse_3d_champ_list else 0.0
         mean_pois = float(np.mean(pois_floor_list)) if pois_floor_list else 2.89
         mean_brier = float(np.mean(brier_list)) if brier_list else 0.0
+        mean_offpeak_r = float(np.mean(offpeak_r_list)) if offpeak_r_list else 0.0
+        mean_floor_le5 = float(np.mean(floor_le5_list)) if floor_le5_list else 0.0
         skill_gain = 100.0 * (mean_base - mean_champ) / max(mean_base, 1e-6)
         skill_gain_3d = 100.0 * (mean_3d_base - mean_3d_champ) / max(mean_3d_base, 1e-6)
         expl_var_pct = 100.0 * (mean_base ** 2 - mean_champ ** 2) / max(mean_base ** 2 - mean_pois ** 2, 0.05)
@@ -818,6 +845,8 @@ def run_champion_challenger_cycle(
             "theoretical_poisson_floor_rmse": round(mean_pois, 4),
             "explainable_variance_captured_pct": round(expl_var_pct, 1),
             "mean_brier_15pct": round(mean_brier, 4),
+            "mean_offpeak_r_rel3": round(mean_offpeak_r, 3),
+            "mean_floor_le5_pct": round(mean_floor_le5, 1),
             "per_uls": per_uls_report,
         }
         conn.execute(
@@ -874,6 +903,8 @@ def run_champion_challenger_cycle(
             "theoretical_poisson_floor_rmse": round(mean_pois, 4),
             "explainable_variance_captured_pct": round(expl_var_pct, 1),
             "mean_brier_15pct": round(mean_brier, 4),
+            "mean_offpeak_r_rel3": round(mean_offpeak_r, 3),
+            "mean_floor_le5_pct": round(mean_floor_le5, 1),
             "n_promoted_hybrid": n_promoted_hybrid,
             "n_eb_pooled_uls": n_eb_pooled,
             "n_negative_skill_uls": n_negative_skill,

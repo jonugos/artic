@@ -1,13 +1,14 @@
-"""National Serfling + Multi-Strata Orthogonal DLNM & Calibrated ARTIC v4.0 (0 - 100) Engine.
+"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.1 (0 - 100) Engine.
 
 Models all 41 Portuguese Health Regions (39 Mainland ULS + SRS Acores + SESARAM Madeira),
 all 20 Districts/Autonomous Regions, and downscales risk onto all 308 CAOP 2025 Municipalities.
 Features:
 - Elderly-population-weighted municipal exposure integral (308 municipalities -> 41 ULS & 20 Districts)
 - Stage 1 Orthogonal Pure-Cold Gasparrini MMT Cross-Basis (P68/P25/P08, biological lags 2 - 17d) -> ARTIC-Frio
-- Stage 2 Multi-Hazard DLNM (11-var biometeo, CAMS PM2.5/NO2 P80, SNS 24/7 ED CSH P60 + CSP)
+- Stage 2 Bilateral Multi-Hazard DLNM (11-var biometeo + Sub-MMT P68 cool lags, CAMS PM2.5/NO2 P80,
+  SNS 24/7 ED CSH P20/P60 + CSP, and sign-constrained orthogonal mild-winter protective relief)
 - Separate Empirical-Bayes Structural Holiday Baseline (Dec 23 - Jan 10) for counts without distorting ARTIC
-- Forward-aware [t, t+1, t+2] preventable hazard index + OOF-calibrated thresholds & P(Excess >= 15%)
+- De-censored C1-smooth affine off-peak + crisis-tail calibrated ARTIC (0 - 100) & P(Excess >= 15%)
 - 4 Operational Strata: ARTIC Global (TC), ARTIC 65+ (Elderly), ARTIC C&R (Natural/Cardiorespiratory), ARTIC-Frio
 - Heteroscedastic Quasi-Poisson 95% prediction intervals.
 """
@@ -135,6 +136,24 @@ def _forward_3d_burden(arr: np.ndarray) -> np.ndarray:
     return 0.45 * e0 + 0.35 * e1 + 0.20 * e2
 
 
+def _forward_3d_signed(arr: np.ndarray) -> np.ndarray:
+    """Strictly causal signed forward [t, t+1, t+2] expected excess/deficit (0.45*e[t] + 0.35*e[t+1] + 0.20*e[t+2])."""
+    n = len(arr)
+    if n == 0:
+        return arr.copy()
+    e0 = np.asarray(arr, dtype=float)
+    e1 = np.empty_like(e0)
+    e2 = np.empty_like(e0)
+    e1[:-1] = e0[1:]
+    e1[-1] = e0[-1]
+    if n >= 2:
+        e2[:-2] = e0[2:]
+        e2[-2:] = e0[-1]
+    else:
+        e2[:] = e0[-1]
+    return 0.45 * e0 + 0.35 * e1 + 0.20 * e2
+
+
 def compute_artic_score(
     pred_excess: np.ndarray,
     baseline: np.ndarray,
@@ -147,19 +166,78 @@ def compute_artic_score(
     cal_mask: Optional[np.ndarray] = None,
     knots: Optional[Tuple[float, float, float, float]] = None,
     use_forward_window: bool = True,
+    signed_subfloor: bool = False,
+    meteo_weight: float = 0.06,
+    p68_cold: Optional[float] = None,
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float, float, float]]:
     """Compute empirically calibrated composite ARTIC (0 - 100) risk index.
 
-    Uses forward-aware [t, t+1, t+2] expected preventable hazard burden (88% weight)
-    paired with biological lagged thermal/phenomenon memory (12% weight, lags 2 - 14d),
-    anchored at winter training percentiles (P50->22, P78->35, P90->60, P97.5->80).
+    In v4.1 (signed_subfloor=True), preserves signed forward [t, t+1, t+2] expected excess/deficit
+    with a C1-smooth affine off-peak calibration (P50->24, P90->60, smooth tanh cushion below 6)
+    and operational crisis tail (P90->60, P97.5->80, smooth saturation toward 99).
     """
+    elderly_vuln = float(np.clip(elderly_pct / 23.0, 0.90, 1.18))
+    phen_raw = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phenom_code)
+    phen_lagged = 0.40 * phen_raw + 0.60 * _build_lag_block(phen_raw, 1, 6)
+
+    if signed_subfloor:
+        if use_forward_window:
+            exc_3d = _forward_3d_signed(pred_excess)
+        else:
+            exc_3d = pd.Series(pred_excess).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+
+        rel_exc = (100.0 * exc_3d / np.maximum(baseline, 0.8)) * elderly_vuln
+        z_spell = exc_3d / max(0.38 * float(sigma_r), 0.35)
+
+        if p68_cold is not None:
+            cold_anom = (
+                0.08 * (p68_cold - tmin_c)
+                + 0.42 * np.maximum(0.0, p25_cold - tmin_c)
+                + 0.65 * np.maximum(0.0, p08_cold - tmin_c)
+            )
+        else:
+            cold_anom = (
+                0.45 * np.maximum(0.0, p25_cold - tmin_c)
+                + 0.65 * np.maximum(0.0, p08_cold - tmin_c)
+            )
+        cold_lagged = (
+            0.55 * _build_lag_block(cold_anom, 2, 7)
+            + 0.45 * _build_lag_block(cold_anom, 8, 15)
+        )
+        meteo_mem = cold_lagged + 0.40 * phen_lagged
+        w_z = 0.76 - float(meteo_weight)
+        raw_stress = np.nan_to_num(
+            w_z * z_spell + 0.24 * (rel_exc / 10.0) + float(meteo_weight) * meteo_mem,
+            nan=0.0,
+            posinf=0.0,
+            neginf=0.0,
+        )
+
+        if knots is None:
+            ref = raw_stress[cal_mask] if (cal_mask is not None and int(cal_mask.sum()) >= 60) else raw_stress
+            q50 = float(np.percentile(ref, 50))
+            q90 = max(float(np.percentile(ref, 90)), q50 + 0.45)
+            q975 = max(float(np.percentile(ref, 97.5)), q90 + 0.35)
+            q78 = q50 + (11.0 / 36.0) * (q90 - q50)
+            knots = (round(q50, 3), round(q78, 3), round(q90, 3), round(q975, 3))
+        else:
+            q50, q78, q90, q975 = knots
+            q90 = max(q90, q50 + 0.45)
+            q975 = max(q975, q90 + 0.35)
+
+        lin_lo = 24.0 + 36.0 * (raw_stress - q50) / (q90 - q50)
+        lo_val = np.where(lin_lo < 6.0, 6.0 - 5.0 * np.tanh((6.0 - lin_lo) / 5.0), lin_lo)
+        hi_lin = 60.0 + 20.0 * (raw_stress - q90) / (q975 - q90)
+        hi_val = np.where(hi_lin > 88.0, 88.0 + 11.0 * np.tanh((hi_lin - 88.0) / 11.0), hi_lin)
+        out = np.where(raw_stress <= q90, lo_val, hi_val)
+        artic = np.clip(np.round(out, 1), 0.0, 100.0)
+        return artic, raw_stress, knots
+
     if use_forward_window:
         exc_3d = _forward_3d_burden(pred_excess)
     else:
         exc_3d = pd.Series(np.maximum(0.0, pred_excess)).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
 
-    elderly_vuln = float(np.clip(elderly_pct / 23.0, 0.90, 1.18))
     rel_exc = (100.0 * exc_3d / np.maximum(baseline, 0.8)) * elderly_vuln
     z_spell = exc_3d / max(0.38 * float(sigma_r), 0.35)
 
@@ -168,8 +246,6 @@ def compute_artic_score(
         0.55 * _build_lag_block(cold_anom, 2, 7)
         + 0.45 * _build_lag_block(cold_anom, 8, 15)
     )
-    phen_raw = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phenom_code)
-    phen_lagged = 0.40 * phen_raw + 0.60 * _build_lag_block(phen_raw, 1, 6)
     meteo_mem = cold_lagged + 0.40 * phen_lagged
 
     raw_stress = np.nan_to_num(
@@ -773,7 +849,7 @@ def compute_stage1_pure_cold(
         w1 = float(np.clip(stage1_prior_weight, 0.0, 0.70))
         pure_cold_exc = (1.0 - w1) * pure_cold_exc + w1 * (nat_stage1_rel * baseline)
 
-    # Calibrate pure-cold ARTIC-Frio (0 - 100) using forward-aware [t, t+1, t+2] burden
+    # Calibrate pure-cold ARTIC-Frio (0 - 100) using de-censored v4.1 continuous thermal calibration
     cal_m = base_mask & is_winter_m
     artic_frio, _, _ = compute_artic_score(
         pure_cold_exc,
@@ -786,6 +862,9 @@ def compute_stage1_pure_cold(
         elderly_pct=elderly_pct,
         cal_mask=cal_m,
         use_forward_window=True,
+        signed_subfloor=True,
+        meteo_weight=0.14,
+        p68_cold=p68,
     )
     return {"pure_cold_excess": pure_cold_exc, "artic_frio": artic_frio}
 
@@ -858,12 +937,14 @@ def _build_dlnm_matrix_with_penalties(
     p80_pm25: float = 12.0,
     p80_no2: float = 18.0,
     p60_ed: float = 10.0,
+    p68_cold: Optional[float] = None,
+    p20_ed: float = 6.0,
     hol_ny: Optional[np.ndarray] = None,
     resp_extra: Optional[Dict[str, np.ndarray]] = None,
     use_smooth_splines: bool = True,
     use_multihazard_v3: bool = True,
 ) -> Tuple[np.ndarray, Dict[str, List[int]], np.ndarray]:
-    """Build v4.0 multi-hazard design matrix with biological lag splines (lags 2 - 18d) and differential ridge."""
+    """Build v4.1 bilateral multi-hazard design matrix with sub-MMT lags (lags 2 - 18d) and differential ridge."""
     tmin = w["tmin_c"]
     tmax = w["tmax_c"]
     tmean = w.get("tmean_c", 0.5 * (tmin + tmax))
@@ -926,6 +1007,12 @@ def _build_dlnm_matrix_with_penalties(
         groups["cold"].append(len(cols))
         cols.append(_build_lag_block(hdd_excess, 2, 8))
         pen_mult.append(2.0)
+        p68_eff = p68_cold if p68_cold is not None else (p25_cold + 4.5)
+        c_sub_mmt = np.maximum(0.0, p68_eff - tmin)
+        for ls, le in [(2, 8), (9, 16)]:
+            groups["cold"].append(len(cols))
+            cols.append(_build_lag_block(c_sub_mmt, ls, le))
+            pen_mult.append(2.5)
 
     # 2. Meteorological phenomena
     for ls, le in [(1, 6), (7, 14)]:
@@ -954,7 +1041,7 @@ def _build_dlnm_matrix_with_penalties(
         cols.append(_build_lag_block(no2_exc, 0, 4))
         pen_mult.append(4.0)
 
-    # 4. Respiratory circulation (Unified CSP ILI + thresholded 24/7 Hospital ED)
+    # 4. Respiratory circulation (Unified CSP ILI + thresholded & sub-peak 24/7 Hospital ED)
     for ls, le in [(0, 6), (7, 14)]:
         groups["flu"].append(len(cols))
         cols.append(_build_lag_block(flu_eff, ls, le))
@@ -962,6 +1049,11 @@ def _build_dlnm_matrix_with_penalties(
     groups["flu"].append(len(cols))
     cols.append(cold_flu_synergy)
     pen_mult.append(1.0)
+    if use_multihazard_v3 and resp_extra is not None and "ed_resp_pct" in resp_extra:
+        ed_sub = np.maximum(0.0, resp_extra["ed_resp_pct"] - p20_ed) / 10.0
+        groups["flu"].append(len(cols))
+        cols.append(_build_lag_block(ed_sub, 0, 5))
+        pen_mult.append(2.0)
 
     return np.column_stack(cols), groups, np.array(pen_mult, dtype=float)
 
@@ -1112,9 +1204,16 @@ def precompute_dlnm_fold(
     hist_mask = tr_eff if int(tr_eff.sum()) > 120 else np.ones(n, dtype=bool)
     p25_cold = float(np.percentile(w["tmin_c"][hist_mask], 25))
     p08_cold = float(np.percentile(w["tmin_c"][hist_mask], 8))
+    p68_cold = max(float(np.percentile(w["tmin_c"][hist_mask], 68)), p25_cold + 2.0)
     p25_tmax = float(np.percentile(w["tmax_c"][hist_mask], 25))
     tmean_arr = w.get("tmean_c", 0.5 * (w["tmin_c"] + w["tmax_c"]))
     p25_tmean = float(np.percentile(tmean_arr[hist_mask], 25))
+    win_hist = hist_mask & is_winter_m
+    p50_tmean_win = (
+        float(np.percentile(tmean_arr[win_hist], 50))
+        if int(win_hist.sum()) >= 20
+        else float(np.percentile(tmean_arr[hist_mask], 30))
+    )
     if p08_cold >= p25_cold - 0.5:
         p08_cold = p25_cold - 1.5
 
@@ -1127,8 +1226,10 @@ def precompute_dlnm_fold(
     if resp_extra is not None and "ed_resp_pct" in resp_extra and int(post16_hist.sum()) >= 30:
         ed_vals = resp_extra["ed_resp_pct"][post16_hist]
         p60_ed = float(np.percentile(ed_vals, 60)) if np.any(ed_vals > 0) else 10.0
+        p20_ed = float(np.percentile(ed_vals, 20)) if np.any(ed_vals > 0) else 6.0
     else:
         p60_ed = 10.0
+        p20_ed = 6.0
 
     hol_k1, _ = _year_end_holiday_kernels(dt)
 
@@ -1142,6 +1243,8 @@ def precompute_dlnm_fold(
         p80_pm25=p80_pm25,
         p80_no2=p80_no2,
         p60_ed=p60_ed,
+        p68_cold=p68_cold,
+        p20_ed=p20_ed,
         hol_ny=hol_k1,
         resp_extra=resp_extra,
         use_smooth_splines=use_smooth_splines,
@@ -1168,6 +1271,18 @@ def precompute_dlnm_fold(
     y_std = y_tr * sw_fit
     X_clean = np.nan_to_num(X, nan=0.0, posinf=0.0, neginf=0.0)
 
+    # Precompute 2-column orthogonal sign-constrained mild-winter protective thermal relief basis
+    warm_win = np.maximum(0.0, tmean_arr - p50_tmean_win)
+    W_mild = np.nan_to_num(
+        np.column_stack([-_build_lag_block(warm_win, 1, 7), -_build_lag_block(warm_win, 8, 16)]),
+        nan=0.0,
+        posinf=0.0,
+        neginf=0.0,
+    )
+    W_tr = W_mild[fit_mask]
+    w_scale = np.maximum(np.std(W_tr, axis=0), 1e-4)
+    W_std = np.nan_to_num((W_tr / w_scale) * sw_fit[:, None], nan=0.0, posinf=0.0, neginf=0.0)
+
     return {
         "n": n,
         "H": H,
@@ -1177,9 +1292,13 @@ def precompute_dlnm_fold(
         "baseline_structural": baseline_structural,
         "hol_eb": hol_eb,
         "sigma_r": sigma_r,
+        "p68_cold": p68_cold,
         "p25_cold": p25_cold,
         "p08_cold": p08_cold,
+        "use_multihazard_v3": use_multihazard_v3,
         "tr_eff": tr_eff,
+        "fit_mask": fit_mask,
+        "sw_fit": sw_fit,
         "base_mask": base_mask,
         "cons_obs": cons_obs,
         "not_covid": not_covid,
@@ -1188,6 +1307,9 @@ def precompute_dlnm_fold(
         "y_std": y_std,
         "col_scale": col_scale,
         "X_clean": X_clean,
+        "W_std": W_std,
+        "w_scale": w_scale,
+        "W_clean": W_mild,
         "groups": groups,
         "pen_mult": pen_mult,
     }
@@ -1198,7 +1320,7 @@ def solve_precomputed_dlnm(
     ridge_lambda: float = 45.0,
     null_model: bool = False,
 ) -> Dict[str, np.ndarray]:
-    """Solve differential-ridge NNLS on a precomputed fold design in <0.5ms."""
+    """Solve differential-ridge NNLS + orthogonal mild-winter protective relief on a precomputed fold in <1ms."""
     n = pre["n"]
     groups = pre["groups"]
     if null_model:
@@ -1209,6 +1331,7 @@ def solve_precomputed_dlnm(
             "excess_phen": np.zeros(n, dtype=float),
             "excess_aq": np.zeros(n, dtype=float),
             "excess_flu": np.zeros(n, dtype=float),
+            "mild_relief": np.zeros(n, dtype=float),
         }
 
     p = pre["X_std"].shape[1]
@@ -1219,12 +1342,30 @@ def solve_precomputed_dlnm(
     coef = coef_std / pre["col_scale"]
 
     Xc = pre["X_clean"]
+    excess_cold = Xc[:, groups["cold"]] @ coef[groups["cold"]] if groups["cold"] else np.zeros(n)
+    excess_phen = Xc[:, groups["phenomena"]] @ coef[groups["phenomena"]] if groups["phenomena"] else np.zeros(n)
+    excess_aq = Xc[:, groups["air_quality"]] @ coef[groups["air_quality"]] if groups["air_quality"] else np.zeros(n)
+    excess_flu = Xc[:, groups["flu"]] @ coef[groups["flu"]] if groups["flu"] else np.zeros(n)
+
+    if pre.get("use_multihazard_v3", False) and "W_std" in pre:
+        exc_pos_fit = (excess_cold + excess_phen + excess_aq + excess_flu)[pre["fit_mask"]] * pre["sw_fit"]
+        y_rem_std = pre["y_std"] - exc_pos_fit
+        lam_mild = max(120.0, 2.0 * float(ridge_lambda))
+        bw_std, _ = nnls(
+            np.vstack([pre["W_std"], math.sqrt(lam_mild) * np.eye(2)]),
+            np.concatenate([y_rem_std, np.zeros(2)]),
+        )
+        mild_relief = pre["W_clean"] @ (bw_std / pre["w_scale"])
+    else:
+        mild_relief = np.zeros(n, dtype=float)
+
     return {
         "coef": coef,
-        "excess_cold": Xc[:, groups["cold"]] @ coef[groups["cold"]] if groups["cold"] else np.zeros(n),
-        "excess_phen": Xc[:, groups["phenomena"]] @ coef[groups["phenomena"]] if groups["phenomena"] else np.zeros(n),
-        "excess_aq": Xc[:, groups["air_quality"]] @ coef[groups["air_quality"]] if groups["air_quality"] else np.zeros(n),
-        "excess_flu": Xc[:, groups["flu"]] @ coef[groups["flu"]] if groups["flu"] else np.zeros(n),
+        "excess_cold": excess_cold,
+        "excess_phen": excess_phen,
+        "excess_aq": excess_aq,
+        "excess_flu": excess_flu,
+        "mild_relief": mild_relief,
     }
 
 
@@ -1249,7 +1390,7 @@ def fit_mainland_national_prior(
     ]
     n = len(dates)
     if not mainland_ids:
-        return {g: np.zeros(n, dtype=float) for g in ("cold", "phen", "aq", "flu", "stage1_cold")}
+        return {g: np.zeros(n, dtype=float) for g in ("cold", "phen", "aq", "flu", "mild_rel", "stage1_cold")}
 
     nat_y = uls_piv[mainland_ids].sum(axis=1, min_count=10).to_numpy(dtype=float)
     w_nat = downscale_point_weather(39.6, -8.4, 220.0, weather_pivots, bias_c=0.0, aq_pivots=aq_pivots)
@@ -1286,6 +1427,7 @@ def fit_mainland_national_prior(
         "phen": fn["excess_phen"] / denom,
         "aq": fn["excess_aq"] / denom,
         "flu": fn["excess_flu"] / denom,
+        "mild_rel": fn["mild_relief"] / denom,
         "stage1_cold": fn["pure_cold_excess"] / denom,
     }
 
@@ -1316,7 +1458,7 @@ def fit_serfling_and_dlnm(
     is_island: bool = False,
     compute_multistrata: bool = True,
 ) -> Dict[str, Any]:
-    """Fit recency-weighted Serfling + ARTIC v4.0 Two-Stage Orthogonal Multi-Strata DLNM + calibrated indices."""
+    """Fit recency-weighted Serfling + ARTIC v4.1 Two-Stage Bilateral Orthogonal Multi-Strata DLNM + calibrated indices."""
     pre = precompute_dlnm_fold(
         dates=dates,
         deaths=deaths,
@@ -1341,6 +1483,7 @@ def fit_serfling_and_dlnm(
     excess_phen = sol["excess_phen"]
     excess_aq = sol["excess_aq"]
     excess_flu = sol["excess_flu"]
+    mild_relief = sol["mild_relief"]
 
     if prior_weight > 0.0 and national_prior_rel is not None and (not null_model):
         wp = float(np.clip(prior_weight, 0.0, 0.85))
@@ -1348,8 +1491,10 @@ def fit_serfling_and_dlnm(
         excess_phen = (1.0 - wp) * excess_phen + wp * (national_prior_rel["phen"] * baseline)
         excess_aq = (1.0 - wp) * excess_aq + wp * (national_prior_rel["aq"] * baseline)
         excess_flu = (1.0 - wp) * excess_flu + wp * (national_prior_rel["flu"] * baseline)
+        if "mild_rel" in national_prior_rel:
+            mild_relief = (1.0 - wp) * mild_relief + wp * (national_prior_rel["mild_rel"] * baseline)
 
-    pred_excess_dlnm = excess_cold + excess_phen + excess_aq + excess_flu
+    pred_excess_dlnm = excess_cold + excess_phen + excess_aq + excess_flu + mild_relief
     pred_base_dlnm = np.maximum(0.1, baseline_struct + pred_excess_dlnm)
 
     ar_offset = _compute_causal_ar_offset(
@@ -1364,7 +1509,7 @@ def fit_serfling_and_dlnm(
     pred_excess = pred_deaths - baseline
 
     # Preventable hazard excess (free of Monday/Sunday dow_adj and deterministic holiday calendar bumps)
-    exc_preventable = np.maximum(0.0, pred_excess_dlnm + ar_offset)
+    exc_preventable = (pred_excess_dlnm + ar_offset) if use_multihazard_v3 else np.maximum(0.0, pred_excess_dlnm + ar_offset)
     cal_mask = pre["tr_eff"] & pre["not_covid"] & pre["is_winter_m"]
 
     artic, raw_stress, knots = compute_artic_score(
@@ -1378,6 +1523,8 @@ def fit_serfling_and_dlnm(
         elderly_pct=elderly_pct,
         cal_mask=cal_mask,
         use_forward_window=True,
+        signed_subfloor=use_multihazard_v3,
+        meteo_weight=0.06,
     )
 
     # Heteroscedastic Quasi-Poisson 95% prediction intervals (estimated strictly on base_mask)
@@ -1414,12 +1561,14 @@ def fit_serfling_and_dlnm(
         artic_frio = s1["artic_frio"]
 
         elderly_share = float(np.clip(0.864 * ((elderly_pct / 23.5) ** 0.35), 0.68, 0.94))
+        ar_for_strata = ar_offset if use_multihazard_v3 else np.maximum(0.0, ar_offset)
         exc_65p = (
             1.16 * excess_cold
             + 1.05 * excess_phen
             + 1.08 * excess_aq
             + 1.14 * excess_flu
-            + 0.88 * np.maximum(0.0, ar_offset)
+            + 1.05 * mild_relief
+            + 0.88 * ar_for_strata
         )
         base_65p = np.maximum(0.15, baseline * elderly_share)
         pred_deaths_65p = np.maximum(0.05, pred_deaths * elderly_share + 0.12 * np.maximum(0.0, excess_cold))
@@ -1434,6 +1583,8 @@ def fit_serfling_and_dlnm(
             elderly_pct=elderly_pct,
             cal_mask=cal_mask,
             use_forward_window=True,
+            signed_subfloor=use_multihazard_v3,
+            meteo_weight=0.06,
         )
 
         exc_cr = (
@@ -1441,7 +1592,8 @@ def fit_serfling_and_dlnm(
             + 0.95 * excess_phen
             + 1.30 * excess_aq
             + 1.22 * excess_flu
-            + 0.80 * np.maximum(0.0, ar_offset)
+            + 1.00 * mild_relief
+            + 0.80 * ar_for_strata
         )
         artic_cr, _, _ = compute_artic_score(
             exc_cr,
@@ -1454,6 +1606,8 @@ def fit_serfling_and_dlnm(
             elderly_pct=elderly_pct,
             cal_mask=cal_mask,
             use_forward_window=True,
+            signed_subfloor=use_multihazard_v3,
+            meteo_weight=0.06,
         )
         prob_exc15 = _calibrate_excess15_probability(artic, deaths, baseline, cal_mask)
     else:
@@ -1484,6 +1638,7 @@ def fit_serfling_and_dlnm(
         "excess_phen": excess_phen,
         "excess_aq": excess_aq,
         "excess_flu": excess_flu,
+        "mild_relief": mild_relief,
         "pure_cold_excess": pure_cold_excess,
         "artic": artic,
         "artic_65p": artic_65p,
@@ -1660,7 +1815,11 @@ def compute_national_models(
                 hyb_adj = w_hyb * hybrid_residuals[uid]
                 pred_deaths = np.maximum(0.1, fit["pred_deaths"] + hyb_adj)
                 pred_excess = pred_deaths - fit["baseline"]
-                exc_prev = np.maximum(0.0, pred_deaths - fit["baseline_structural"])
+                exc_prev = (
+                    (pred_deaths - fit["baseline_structural"])
+                    if u_mh
+                    else np.maximum(0.0, pred_deaths - fit["baseline_structural"])
+                )
                 cal_m = (~np.isnan(deaths_arr)) & (~provisional_mask) & not_covid & is_winter_m
                 artic, raw_stress, knots = compute_artic_score(
                     exc_prev,
@@ -1673,11 +1832,13 @@ def compute_national_models(
                     elderly_pct=float(u.get("elderly_pct", 23.0)),
                     cal_mask=cal_m,
                     use_forward_window=True,
+                    signed_subfloor=u_mh,
+                    meteo_weight=0.06,
                 )
                 hw = 1.96 * np.sqrt(fit["phi_qp"] * np.maximum(pred_deaths, 0.25))
                 pred_lo = np.maximum(0.0, pred_deaths - hw)
                 pred_hi = pred_deaths + hw
-                champion_model = up.get("champion_family", "Hybrid-v4.0 (EB-DLNM+LGBM)")
+                champion_model = up.get("champion_family", "Hybrid-v4.1 (EB-DLNM+LGBM)")
             else:
                 pred_deaths = fit["pred_deaths"]
                 pred_excess = fit["pred_excess"]
@@ -1688,7 +1849,7 @@ def compute_national_models(
                 knots = tuple(fit["artic_knots"])
                 champion_model = up.get(
                     "champion_family",
-                    "EB-DLNM-v4.0" if u_pw > 0.0 else "DLNM-v4.0-MultiStrata",
+                    "EB-DLNM-v4.1" if u_pw > 0.0 else "DLNM-v4.1-MultiStrata",
                 )
 
             uls_results[uid] = {
@@ -1776,8 +1937,8 @@ def compute_national_models(
             dist_results[did] = {
                 "meta": d,
                 "bias_c": 0.0,
-                "champion_model": "EB-DLNM-v4.0" if d_pw > 0.0 else "DLNM-v4.0-MultiStrata",
-                "link_mode": "eb_v4" if d_pw > 0.0 else "additive_v4",
+                "champion_model": "EB-DLNM-v4.1" if d_pw > 0.0 else "DLNM-v4.1-MultiStrata",
+                "link_mode": "eb_v41" if d_pw > 0.0 else "additive_v41",
                 "tuned_lambda": 160.0 if is_island_d else ridge_lambda,
                 "tuned_prior_weight": d_pw,
                 "tuned_ar_alpha": 0.25,
