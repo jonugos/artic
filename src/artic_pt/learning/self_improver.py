@@ -1,4 +1,4 @@
-"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.1.
+"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.2.
 
 Strictly zero-leakage nested chronological CV:
 - Rolling 4-Winter Expanding Inner CV (414 OOF winter days strictly < 2023-11-01)
@@ -199,12 +199,17 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
     te_period = (dt >= pd.Timestamp("2014-12-01")) & (dt <= pd.Timestamp("2016-03-31")) & is_winter
 
     muns_by_uls: Dict[str, List[Dict[str, Any]]] = {}
+    mun_by_name: Dict[str, Dict[str, Any]] = {}
     for m in meta["municipalities_308"]:
         muns_by_uls.setdefault(m["uls"], []).append(m)
+        mun_by_name.setdefault(m["name"], m)
+    for u_m in meta["uls_41"]:
+        if not muns_by_uls.get(u_m["id"]):
+            muns_by_uls[u_m["id"]] = [mun_by_name[mn] for mn in u_m.get("municipalities", []) if mn in mun_by_name]
     mun_cache: Dict[str, Dict[str, np.ndarray]] = {}
 
     nat_hol_pre16 = fit_national_holiday_eb_rel(
-        dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg, train_mask=tr_period
+        dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg, train_mask=tr_period, mun_weather_cache=mun_cache
     )
     nat_prior_pre16 = fit_mainland_national_prior(
         dates=dates,
@@ -217,6 +222,7 @@ def evaluate_pre2016_untreated_backtest(conn, per_uls_params: Dict[str, Dict[str
         use_v3_calendar=True,
         use_smooth_splines=True,
         use_multihazard_v3=True,
+        mun_weather_cache=mun_cache,
     )
 
     r_bases, r_arts, aucs = [], [], []
@@ -348,8 +354,13 @@ def run_champion_challenger_cycle(
             not_covid &= ~((dt >= pd.Timestamp(c_start)) & (dt <= pd.Timestamp(c_end)))
 
         muns_by_uls: Dict[str, List[Dict[str, Any]]] = {}
+        mun_by_name: Dict[str, Dict[str, Any]] = {}
         for m in meta["municipalities_308"]:
             muns_by_uls.setdefault(m["uls"], []).append(m)
+            mun_by_name.setdefault(m["name"], m)
+        for u_m in meta["uls_41"]:
+            if not muns_by_uls.get(u_m["id"]):
+                muns_by_uls[u_m["id"]] = [mun_by_name[mn] for mn in u_m.get("municipalities", []) if mn in mun_by_name]
         mun_cache: Dict[str, Dict[str, np.ndarray]] = {}
 
         inner_folds = _get_inner_folds(dt, is_winter, not_covid, cv_mode=cv_mode)
@@ -370,7 +381,7 @@ def run_champion_challenger_cycle(
             nat_hol_by_fold.append(
                 fit_national_holiday_eb_rel(
                     dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg,
-                    tr_p & (~provisional_mask), provisional_mask,
+                    tr_p & (~provisional_mask), provisional_mask, mun_weather_cache=mun_cache,
                 )
                 if use_v3_calendar
                 else None
@@ -378,7 +389,7 @@ def run_champion_challenger_cycle(
         nat_hol_outer = (
             fit_national_holiday_eb_rel(
                 dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg,
-                outer_tr_period & (~provisional_mask), provisional_mask,
+                outer_tr_period & (~provisional_mask), provisional_mask, mun_weather_cache=mun_cache,
             )
             if use_v3_calendar
             else None
@@ -400,6 +411,7 @@ def run_champion_challenger_cycle(
                         use_v3_calendar=use_v3_calendar,
                         use_smooth_splines=use_smooth_splines,
                         use_multihazard_v3=use_multihazard_v3,
+                        mun_weather_cache=mun_cache,
                     )
                 )
             nat_prior_outer = fit_mainland_national_prior(
@@ -414,6 +426,7 @@ def run_champion_challenger_cycle(
                 use_v3_calendar=use_v3_calendar,
                 use_smooth_splines=use_smooth_splines,
                 use_multihazard_v3=use_multihazard_v3,
+                mun_weather_cache=mun_cache,
             )
         else:
             nat_prior_by_fold = [None] * len(inner_folds)
@@ -491,7 +504,14 @@ def run_champion_challenger_cycle(
             r3_base = _rmse(y3_all[ote_mask], b3_all[ote_mask])
 
             # Step A: Fast Precomputed Multi-Winter Inner CV (ZERO outer_test leakage!)
-            prior_grid = [0.0] if is_island else prior_grid_mainland
+            # James-Stein minimum Empirical-Bayes pooling for small mainland ULS (< 6.0 daily deaths)
+            mean_daily_d = float(np.nanmean(deaths_arr[otr_mask]))
+            if is_island or (not enable_eb_pooling):
+                prior_grid = [0.0]
+            elif mean_daily_d < 6.0:
+                prior_grid = [0.35, 0.55, 0.75]
+            else:
+                prior_grid = prior_grid_mainland
             fold_pre_list = []
             fold_val_masks = []
             for f_idx, (tr_p, val_p) in enumerate(inner_folds):
@@ -613,9 +633,9 @@ def run_champion_challenger_cycle(
             chosen_lgb_w = 0.0
             if best_pw > 0.0:
                 n_eb_pooled += 1
-                champ_family = "EB-DLNM-v4.1"
+                champ_family = "EB-DLNM-v4.2"
             else:
-                champ_family = "DLNM-v4.1-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
+                champ_family = "DLNM-v4.2-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
 
             # Step C: Multi-Winter 3-of-4 Stability-Gated LightGBM Residual Learner (ZERO outer_test peeking!)
             if enable_hybrid_lgbm and len(fold_pre_list) >= 1 and best_oof_preds_by_fold:
@@ -692,7 +712,7 @@ def run_champion_challenger_cycle(
                         pred_ote_series = np.maximum(0.1, fit_otr["pred_deaths"] + best_val_w * m_lgb_out.predict(X_res))
                         r_champ = _rmse(y_ote, pred_ote_series[ote_mask])
                         chosen_lgb_w = best_val_w
-                        champ_family = "Hybrid-v4.1 (EB-DLNM+LGBM)"
+                        champ_family = "Hybrid-v4.2 (EB-DLNM+LGBM)"
                         n_promoted_hybrid += 1
 
                         nat_hol_prod = fit_national_holiday_eb_rel(

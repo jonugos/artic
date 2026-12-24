@@ -1,12 +1,13 @@
-"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.1 (0 - 100) Engine.
+"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.2 (0 - 100) Engine.
 
 Models all 41 Portuguese Health Regions (39 Mainland ULS + SRS Acores + SESARAM Madeira),
 all 20 Districts/Autonomous Regions, and downscales risk onto all 308 CAOP 2025 Municipalities.
 Features:
-- Elderly-population-weighted municipal exposure integral (308 municipalities -> 41 ULS & 20 Districts)
+- Elderly-population-weighted municipal exposure integral (308 municipalities -> 41 ULS, 20 Districts & Mainland Prior)
 - Stage 1 Orthogonal Pure-Cold Gasparrini MMT Cross-Basis (P68/P25/P08, biological lags 2 - 17d) -> ARTIC-Frio
 - Stage 2 Bilateral Multi-Hazard DLNM (11-var biometeo + Sub-MMT P68 cool lags, CAMS PM2.5/NO2 P80,
-  SNS 24/7 ED CSH P20/P60 + CSP, and sign-constrained orthogonal mild-winter protective relief)
+  trailing-365d centered 24/7 Hospital ED CSH surge + CSP, orthogonal mild-winter protective relief &
+  post-peak frailty harvesting depletion at lags 18 - 35d)
 - Separate Empirical-Bayes Structural Holiday Baseline (Dec 23 - Jan 10) for counts without distorting ARTIC
 - De-censored C1-smooth affine off-peak + crisis-tail calibrated ARTIC (0 - 100) & P(Excess >= 15%)
 - 4 Operational Strata: ARTIC Global (TC), ARTIC 65+ (Elderly), ARTIC C&R (Natural/Cardiorespiratory), ARTIC-Frio
@@ -682,6 +683,7 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
             out[reg] = {
                 "ili": np.zeros(n, dtype=float),
                 "ed_resp_pct": np.zeros(n, dtype=float),
+                "ed_anom": np.zeros(n, dtype=float),
                 "ed_wait_min": np.zeros(n, dtype=float),
                 "erviss_comp": erviss_arr.copy(),
             }
@@ -692,9 +694,13 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
         ili = _ar1_damp_tail(sub["ili_equiv_index"].reindex(idx), phi=0.92, clip_max=400.0) if "ili_equiv_index" in sub else np.zeros(n)
         ed_r = _ar1_damp_tail(sub["ed_resp_pct"].reindex(idx), phi=0.93, clip_max=80.0) if "ed_resp_pct" in sub else np.zeros(n)
         ed_w = _ar1_damp_tail(sub["ed_wait_min"].reindex(idx), phi=0.90, clip_max=600.0) if "ed_wait_min" in sub else np.zeros(n)
+        # Strictly causal trailing 365-day rolling-median centered 24/7 Hospital ED respiratory surge
+        ed_base365 = pd.Series(ed_r).rolling(365, min_periods=45).median().bfill().to_numpy(dtype=float)
+        ed_anom = np.maximum(0.0, ed_r - ed_base365)
         out[reg] = {
             "ili": ili,
             "ed_resp_pct": ed_r,
+            "ed_anom": ed_anom,
             "ed_wait_min": ed_w,
             "erviss_comp": erviss_arr.copy(),
         }
@@ -878,6 +884,7 @@ def fit_national_holiday_eb_rel(
     resp_by_reg: Dict[str, Dict[str, np.ndarray]],
     train_mask: Optional[np.ndarray] = None,
     provisional_mask: Optional[np.ndarray] = None,
+    mun_weather_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
 ) -> np.ndarray:
     """Estimate Mainland National Empirical-Bayes Year-End Holiday relative bump strictly on train_mask."""
     n = len(dates)
@@ -915,7 +922,11 @@ def fit_national_holiday_eb_rel(
         bh, *_ = np.linalg.lstsq(H[cm] * sw2[:, None], nat_y[cm] * sw2, rcond=None)
     bn = np.maximum(10.0, H @ bh)
 
-    wn = downscale_point_weather(39.6, -8.4, 220.0, weather_pivots, bias_c=0.0, aq_pivots=aq_pivots)
+    all_muns = load_national_metadata().get("municipalities_308", [])
+    mainland_muns = [m for m in all_muns if m.get("district") not in ("Açores", "Madeira")]
+    wn = downscale_region_elderly_exposure(
+        mainland_muns, 39.6, -8.4, 220.0, weather_pivots, bias_c=0.0, aq_pivots=aq_pivots, mun_weather_cache=mun_weather_cache
+    )
     rn = resp_by_reg.get("Nacional", next(iter(resp_by_reg.values())))
     hol_k1, hol_k2 = _year_end_holiday_kernels(dt)
     c_n = _build_lag_block(np.maximum(0.0, float(np.percentile(wn["tmin_c"][bm], 25)) - wn["tmin_c"]), 2, 12)
@@ -943,8 +954,9 @@ def _build_dlnm_matrix_with_penalties(
     resp_extra: Optional[Dict[str, np.ndarray]] = None,
     use_smooth_splines: bool = True,
     use_multihazard_v3: bool = True,
+    is_island: bool = False,
 ) -> Tuple[np.ndarray, Dict[str, List[int]], np.ndarray]:
-    """Build v4.1 bilateral multi-hazard design matrix with sub-MMT lags (lags 2 - 18d) and differential ridge."""
+    """Build v4.2 bilateral multi-hazard design matrix with sub-MMT lags (lags 2 - 18d) and trailing-365d ED surge."""
     tmin = w["tmin_c"]
     tmax = w["tmax_c"]
     tmean = w.get("tmean_c", 0.5 * (tmin + tmax))
@@ -963,15 +975,7 @@ def _build_dlnm_matrix_with_penalties(
     wc_excess = np.maximum(0.0, (tmin - tapp) - 1.5) * (tmin < (p25_cold + 2.5))
     wet_cold = (precip >= 3.0).astype(float) * np.maximum(0.0, (p25_cold + 2.0) - tmin)
 
-    if use_multihazard_v3 and resp_extra is not None and "ed_resp_pct" in resp_extra:
-        ed_resp = resp_extra["ed_resp_pct"]
-        ed_surge = np.maximum(0.0, ed_resp - p60_ed) * 4.5
-        flu_eff = (0.70 * np.maximum(0.0, flu) + 0.30 * ed_surge) / 25.0
-        if hol_ny is not None:
-            flu_eff = np.where(hol_ny > 0.25, np.maximum(flu_eff, 0.85 * ed_surge / 25.0), flu_eff)
-    else:
-        flu_eff = np.maximum(0.0, flu) / 25.0
-
+    flu_eff = np.maximum(0.0, flu) / 25.0
     cold_flu_synergy = (_build_lag_block(cold_mild, 2, 9) * _build_lag_block(flu_eff, 0, 7)) / 3.0
 
     cols: List[np.ndarray] = []
@@ -1041,7 +1045,7 @@ def _build_dlnm_matrix_with_penalties(
         cols.append(_build_lag_block(no2_exc, 0, 4))
         pen_mult.append(4.0)
 
-    # 4. Respiratory circulation (Unified CSP ILI + thresholded & sub-peak 24/7 Hospital ED)
+    # 4. Respiratory circulation (CSP ILI + causal trailing-365d centered 24/7 Hospital ED CSH surge on Mainland)
     for ls, le in [(0, 6), (7, 14)]:
         groups["flu"].append(len(cols))
         cols.append(_build_lag_block(flu_eff, ls, le))
@@ -1049,11 +1053,14 @@ def _build_dlnm_matrix_with_penalties(
     groups["flu"].append(len(cols))
     cols.append(cold_flu_synergy)
     pen_mult.append(1.0)
-    if use_multihazard_v3 and resp_extra is not None and "ed_resp_pct" in resp_extra:
-        ed_sub = np.maximum(0.0, resp_extra["ed_resp_pct"] - p20_ed) / 10.0
+    if use_multihazard_v3 and (not is_island) and resp_extra is not None and "ed_anom" in resp_extra:
+        eda = np.maximum(0.0, resp_extra["ed_anom"]) / 5.0
         groups["flu"].append(len(cols))
-        cols.append(_build_lag_block(ed_sub, 0, 5))
-        pen_mult.append(2.0)
+        cols.append(_build_lag_block(eda, 0, 5))
+        pen_mult.append(2.5)
+        groups["flu"].append(len(cols))
+        cols.append(_build_lag_block(eda, 6, 13))
+        pen_mult.append(3.0)
 
     return np.column_stack(cols), groups, np.array(pen_mult, dtype=float)
 
@@ -1080,6 +1087,7 @@ def build_dlnm_design_matrix(
         resp_extra=resp_extra,
         use_smooth_splines=use_smooth_splines,
         use_multihazard_v3=use_multihazard_v3,
+        is_island=is_island,
     )
     return X, groups
 
@@ -1249,6 +1257,7 @@ def precompute_dlnm_fold(
         resp_extra=resp_extra,
         use_smooth_splines=use_smooth_splines,
         use_multihazard_v3=use_multihazard_v3,
+        is_island=is_island,
     )
 
     fit_mask = tr_eff & not_covid & ((months >= 10) | (months <= 4))
@@ -1348,14 +1357,20 @@ def solve_precomputed_dlnm(
     excess_flu = Xc[:, groups["flu"]] @ coef[groups["flu"]] if groups["flu"] else np.zeros(n)
 
     if pre.get("use_multihazard_v3", False) and "W_std" in pre:
-        exc_pos_fit = (excess_cold + excess_phen + excess_aq + excess_flu)[pre["fit_mask"]] * pre["sw_fit"]
+        exc_pos_all = excess_cold + excess_phen + excess_aq + excess_flu
+        exc_pos_fit = exc_pos_all[pre["fit_mask"]] * pre["sw_fit"]
         y_rem_std = pre["y_std"] - exc_pos_fit
+        harv_col = -_build_lag_block(np.maximum(0.0, exc_pos_all), 18, 35)
+        W_all = np.nan_to_num(np.column_stack([pre["W_clean"], harv_col]), nan=0.0, posinf=0.0, neginf=0.0)
+        W_tr = W_all[pre["fit_mask"]]
+        w_sc = np.maximum(np.std(W_tr, axis=0), 1e-4)
+        W_std_all = np.nan_to_num((W_tr / w_sc) * pre["sw_fit"][:, None], nan=0.0, posinf=0.0, neginf=0.0)
         lam_mild = max(120.0, 2.0 * float(ridge_lambda))
         bw_std, _ = nnls(
-            np.vstack([pre["W_std"], math.sqrt(lam_mild) * np.eye(2)]),
-            np.concatenate([y_rem_std, np.zeros(2)]),
+            np.vstack([W_std_all, math.sqrt(lam_mild) * np.eye(W_all.shape[1])]),
+            np.concatenate([y_rem_std, np.zeros(W_all.shape[1])]),
         )
-        mild_relief = pre["W_clean"] @ (bw_std / pre["w_scale"])
+        mild_relief = W_all @ (bw_std / w_sc)
     else:
         mild_relief = np.zeros(n, dtype=float)
 
@@ -1381,6 +1396,7 @@ def fit_mainland_national_prior(
     use_v3_calendar: bool = True,
     use_smooth_splines: bool = True,
     use_multihazard_v3: bool = True,
+    mun_weather_cache: Optional[Dict[str, Dict[str, np.ndarray]]] = None,
 ) -> Dict[str, np.ndarray]:
     """Fit Mainland National pooled Stage-1 & Stage-2 DLNM strictly on train_mask and return relative rates."""
     mainland_ids = [
@@ -1393,11 +1409,23 @@ def fit_mainland_national_prior(
         return {g: np.zeros(n, dtype=float) for g in ("cold", "phen", "aq", "flu", "mild_rel", "stage1_cold")}
 
     nat_y = uls_piv[mainland_ids].sum(axis=1, min_count=10).to_numpy(dtype=float)
-    w_nat = downscale_point_weather(39.6, -8.4, 220.0, weather_pivots, bias_c=0.0, aq_pivots=aq_pivots)
+    all_muns = load_national_metadata().get("municipalities_308", [])
+    mainland_muns = [m for m in all_muns if m.get("district") not in ("Açores", "Madeira")]
+    w_nat = downscale_region_elderly_exposure(
+        mainland_muns, 39.6, -8.4, 220.0, weather_pivots, bias_c=0.0, aq_pivots=aq_pivots, mun_weather_cache=mun_weather_cache
+    )
     resp_nat = resp_by_reg.get("Nacional", next(iter(resp_by_reg.values())))
     hol_rel = (
         fit_national_holiday_eb_rel(
-            dates, uls_piv, meta_uls_41, weather_pivots, aq_pivots, resp_by_reg, train_mask, provisional_mask
+            dates,
+            uls_piv,
+            meta_uls_41,
+            weather_pivots,
+            aq_pivots,
+            resp_by_reg,
+            train_mask,
+            provisional_mask,
+            mun_weather_cache=mun_weather_cache,
         )
         if use_v3_calendar
         else None
@@ -1727,14 +1755,27 @@ def compute_national_models(
 
         muns_by_uls: Dict[str, List[Dict[str, Any]]] = {}
         muns_by_dist: Dict[str, List[Dict[str, Any]]] = {}
+        mun_by_name: Dict[str, Dict[str, Any]] = {}
         for m in meta["municipalities_308"]:
             muns_by_uls.setdefault(m["uls"], []).append(m)
             muns_by_dist.setdefault(m["district"], []).append(m)
+            mun_by_name.setdefault(m["name"], m)
+        for u_m in meta["uls_41"]:
+            if not muns_by_uls.get(u_m["id"]):
+                muns_by_uls[u_m["id"]] = [mun_by_name[mn] for mn in u_m.get("municipalities", []) if mn in mun_by_name]
         mun_weather_cache: Dict[str, Dict[str, np.ndarray]] = {}
 
         nat_hol_full = (
             fit_national_holiday_eb_rel(
-                dates, uls_piv, meta["uls_41"], weather_pivots, aq_pivots, resp_by_reg, ~provisional_mask, provisional_mask
+                dates,
+                uls_piv,
+                meta["uls_41"],
+                weather_pivots,
+                aq_pivots,
+                resp_by_reg,
+                ~provisional_mask,
+                provisional_mask,
+                mun_weather_cache=mun_weather_cache,
             )
             if use_v3_calendar
             else None
@@ -1751,6 +1792,7 @@ def compute_national_models(
             use_v3_calendar=use_v3_calendar,
             use_smooth_splines=use_smooth_splines,
             use_multihazard_v3=use_multihazard_v3,
+            mun_weather_cache=mun_weather_cache,
         )
 
         # 1. Fit all 41 ULS/SRS (strictly sorted alphabetically)
@@ -1838,7 +1880,7 @@ def compute_national_models(
                 hw = 1.96 * np.sqrt(fit["phi_qp"] * np.maximum(pred_deaths, 0.25))
                 pred_lo = np.maximum(0.0, pred_deaths - hw)
                 pred_hi = pred_deaths + hw
-                champion_model = up.get("champion_family", "Hybrid-v4.1 (EB-DLNM+LGBM)")
+                champion_model = up.get("champion_family", "Hybrid-v4.2 (EB-DLNM+LGBM)")
             else:
                 pred_deaths = fit["pred_deaths"]
                 pred_excess = fit["pred_excess"]
@@ -1849,7 +1891,7 @@ def compute_national_models(
                 knots = tuple(fit["artic_knots"])
                 champion_model = up.get(
                     "champion_family",
-                    "EB-DLNM-v4.1" if u_pw > 0.0 else "DLNM-v4.1-MultiStrata",
+                    "EB-DLNM-v4.2" if u_pw > 0.0 else "DLNM-v4.2-MultiStrata",
                 )
 
             uls_results[uid] = {
@@ -1937,8 +1979,8 @@ def compute_national_models(
             dist_results[did] = {
                 "meta": d,
                 "bias_c": 0.0,
-                "champion_model": "EB-DLNM-v4.1" if d_pw > 0.0 else "DLNM-v4.1-MultiStrata",
-                "link_mode": "eb_v41" if d_pw > 0.0 else "additive_v41",
+                "champion_model": "EB-DLNM-v4.2" if d_pw > 0.0 else "DLNM-v4.2-MultiStrata",
+                "link_mode": "eb_v42" if d_pw > 0.0 else "additive_v42",
                 "tuned_lambda": 160.0 if is_island_d else ridge_lambda,
                 "tuned_prior_weight": d_pw,
                 "tuned_ar_alpha": 0.25,

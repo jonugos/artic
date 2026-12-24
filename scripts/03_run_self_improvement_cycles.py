@@ -1,4 +1,4 @@
-"""Step 3: Execute 5-cycle autonomous multi-strata Champion-Challenger ablation benchmark (ARTIC v4.1)."""
+"""Step 3: Execute 5-cycle autonomous multi-strata Champion-Challenger ablation benchmark (ARTIC v4.2)."""
 
 import json
 import sys
@@ -82,7 +82,7 @@ def main() -> None:
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_5_champion_v41_bilateral_multistrata",
+                "cycle_label": "cycle_5_champion_v42_ed247_harvest_eb",
                 "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -111,7 +111,7 @@ def main() -> None:
             ORDER BY run_id
             """
         ).fetchall()
-        print("\n5-Cycle Self-Improvement Progression Table (ARTIC v4.1):")
+        print("\n5-Cycle Self-Improvement Progression Table (ARTIC v4.2):")
         for r in rows:
             print(dict(r))
     finally:

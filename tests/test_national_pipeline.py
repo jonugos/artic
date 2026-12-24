@@ -36,6 +36,10 @@ def test_sqlite_real_data_and_all_6_flu_regions():
         assert s["synoptic_weather"]["n_units"] == 22
         assert s["synoptic_weather"]["n"] > 70000
         assert s["sns_flu"]["n_units"] == 6, "All 6 SNS flu regions (including Alentejo) must be populated"
+        ed_cnt = conn.execute(
+            "SELECT COUNT(ed_resp_pct) AS n_r, COUNT(ed_wait_min) AS n_w FROM sns_flu_regional_daily"
+        ).fetchone()
+        assert ed_cnt["n_r"] >= 18000 and ed_cnt["n_w"] >= 18000, "Full 10-year 24/7 Hospital ED CSH series must be populated"
         assert s["air_quality"]["n_units"] == 9, "All 9 CAMS airshed anchors must be populated"
         assert s["air_quality"]["n"] > 30000
         assert s["virology_weekly"]["n"] >= 150

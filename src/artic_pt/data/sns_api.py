@@ -58,7 +58,7 @@ def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
     ed_ep_map: Dict[tuple, float] = {}
     ed_wait_map: Dict[tuple, float] = {}
     try:
-        raw_csh = requests.get(f"{SNS_BASE}/atividade-sindrome-gripal-csh/exports/json", timeout=55).json()
+        raw_csh = requests.get(f"{SNS_BASE}/atividade-sindrome-gripal-csh/exports/json", timeout=90).json()
         for item in raw_csh:
             dt = str(item.get("periodo", ""))[:10]
             val = item.get("valor")
@@ -69,13 +69,24 @@ def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
             v = float(val)
             if "respirat" in ind:
                 ed_resp_map[(reg, dt)] = round(v, 3)
-            elif "episódios de urgência" in ind or "episodios de urgencia" in ind:
-                if "verde" not in ind and "azul" not in ind:
-                    ed_ep_map[(reg, dt)] = round(v, 1)
+            elif ("episódios de urgência" in ind or "episodios de urgencia" in ind) and (
+                "verde" not in ind and "azul" not in ind and "respirat" not in ind
+            ):
+                ed_ep_map[(reg, dt)] = round(v, 1)
             elif "tempo médio de espera" in ind or "tempo medio de espera" in ind:
                 ed_wait_map[(reg, dt)] = round(v, 1)
     except Exception as exc:
         logger.warning("Full CSH Hospital ED fetch skipped: %s", exc)
+
+    # Outer union of (region, date) across both CSP Primary Care and 24/7 Hospital ED (CSH)
+    csp_keys = set(zip(df_all["region"], df_all["date"]))
+    csh_keys = set(ed_resp_map.keys()) | set(ed_ep_map.keys()) | set(ed_wait_map.keys())
+    extra_keys = sorted(csh_keys - csp_keys)
+    if extra_keys:
+        df_extra = pd.DataFrame(
+            [{"region": r, "date": d, "csp_total": 0.0, "csp_flu": 0.0} for r, d in extra_keys]
+        )
+        df_all = pd.concat([df_all, df_extra], ignore_index=True)
 
     flu_rows = []
     for reg, grp in df_all.groupby("region"):
