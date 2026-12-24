@@ -78,17 +78,8 @@ def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
     except Exception as exc:
         logger.warning("Full CSH Hospital ED fetch skipped: %s", exc)
 
-    # Outer union of (region, date) across both CSP Primary Care and 24/7 Hospital ED (CSH)
-    csp_keys = set(zip(df_all["region"], df_all["date"]))
-    csh_keys = set(ed_resp_map.keys()) | set(ed_ep_map.keys()) | set(ed_wait_map.keys())
-    extra_keys = sorted(csh_keys - csp_keys)
-    if extra_keys:
-        df_extra = pd.DataFrame(
-            [{"region": r, "date": d, "csp_total": 0.0, "csp_flu": 0.0} for r, d in extra_keys]
-        )
-        df_all = pd.concat([df_all, df_extra], ignore_index=True)
-
-    flu_rows = []
+    # Compute 7-day rolling CSP ILI strictly on observed CSP dates (never zero-dilute CSH-only trailing dates)
+    csp_ili_map: Dict[tuple, tuple] = {}
     for reg, grp in df_all.groupby("region"):
         g = grp.sort_values("date").reset_index(drop=True)
         rt = g["csp_total"].rolling(7, min_periods=1).sum()
@@ -96,19 +87,26 @@ def sync_sns_national(conn: sqlite3.Connection) -> Dict[str, Any]:
         rate_1k = np.where(rt > 0, (rf / rt) * 1000.0, 0.0)
         ili = np.round(np.clip(rate_1k * 15.0, 0.0, 220.0), 1)
         for row, ili_v in zip(g.itertuples(), ili):
-            k = (reg, row.date)
-            flu_rows.append(
-                (
-                    reg,
-                    row.date,
-                    float(row.csp_total),
-                    float(row.csp_flu),
-                    float(ili_v),
-                    ed_resp_map.get(k),
-                    ed_ep_map.get(k),
-                    ed_wait_map.get(k),
-                )
+            csp_ili_map[(reg, row.date)] = (float(row.csp_total), float(row.csp_flu), float(ili_v))
+
+    # Outer union of (region, date) across both CSP Primary Care and 24/7 Hospital ED (CSH)
+    all_keys = sorted(set(csp_ili_map.keys()) | set(ed_resp_map.keys()) | set(ed_ep_map.keys()) | set(ed_wait_map.keys()))
+    flu_rows = []
+    for k in all_keys:
+        reg, dt_str = k
+        csp_vals = csp_ili_map.get(k)
+        flu_rows.append(
+            (
+                reg,
+                dt_str,
+                csp_vals[0] if csp_vals is not None else None,
+                csp_vals[1] if csp_vals is not None else None,
+                csp_vals[2] if csp_vals is not None else None,
+                ed_resp_map.get(k),
+                ed_ep_map.get(k),
+                ed_wait_map.get(k),
             )
+        )
 
     conn.executemany(
         """

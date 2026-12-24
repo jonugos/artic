@@ -1,4 +1,4 @@
-"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.3 (0 - 100) Engine.
+"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.4 (0 - 100) Engine.
 
 Models all 41 Portuguese Health Regions (39 Mainland ULS + SRS Acores + SESARAM Madeira),
 all 20 Districts/Autonomous Regions, and downscales risk onto all 308 CAOP 2025 Municipalities.
@@ -652,7 +652,30 @@ def _ar1_damp_tail(series: pd.Series, phi: float = 0.92, clip_max: float = 400.0
     return np.clip(vals, 0.0, clip_max)
 
 
-def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[str, np.ndarray]]:
+def _ar1_damp_tail_to_baseline(
+    series: pd.Series, phi: float = 0.93, clip_max: float = 80.0
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Interpolate interior gaps (<=14d), compute causal trailing-365d median baseline,
+    and smoothly AR(1)-damp missing forecast tail toward the trailing-365d baseline (not 0.0).
+    """
+    s = pd.to_numeric(series, errors="coerce").astype(float).interpolate(limit=14)
+    raw_vals = s.to_numpy(dtype=float)
+    base365 = pd.Series(raw_vals).rolling(365, min_periods=45).median().ffill().bfill().fillna(0.0).to_numpy(dtype=float)
+    vals = raw_vals.copy()
+    valid_idx = np.where(~np.isnan(vals))[0]
+    if len(valid_idx):
+        last_i = int(valid_idx[-1])
+        last_v = float(vals[last_i])
+        base_last = float(base365[last_i])
+        for t in range(last_i + 1, len(vals)):
+            vals[t] = base_last + (last_v - base_last) * (phi ** (t - last_i))
+    vals = np.nan_to_num(vals, nan=0.0, posinf=0.0, neginf=0.0)
+    vals = pd.Series(vals).rolling(7, min_periods=1).mean().to_numpy(dtype=float)
+    vals = np.clip(vals, 0.0, clip_max)
+    return vals, base365
+
+
+def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[str, Any]]:
     """Load SNS CSP ILI, 24/7 Hospital ED (CSH) respiratory %, ED wait time, and ECDC ERVISS virology."""
     n = len(dates)
     idx = pd.Index(dates, name="date")
@@ -677,7 +700,7 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
         "SELECT region, date, ili_equiv_index, ed_resp_pct, ed_wait_min FROM sns_flu_regional_daily ORDER BY date",
         conn,
     )
-    out: Dict[str, Dict[str, np.ndarray]] = {}
+    out: Dict[str, Dict[str, Any]] = {}
     regions = ["Norte", "Centro", "LVT", "Alentejo", "Algarve", "Nacional"]
     if df.empty:
         for reg in regions:
@@ -688,6 +711,8 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
                 "ed_wait_min": np.zeros(n, dtype=float),
                 "erviss_comp": erviss_arr.copy(),
                 "clinical_avail": np.zeros(n, dtype=bool),
+                "last_csp_date": "",
+                "last_ed_date": "",
             }
         return out
 
@@ -706,12 +731,13 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
         has_raw = (raw_ili.notna() | raw_ed.notna()).astype(float)
         # True whenever a raw clinical observation occurred within the trailing 21 days (covers live + 14d forecast tail)
         clinical_avail = has_raw.rolling(22, min_periods=1).max().to_numpy(dtype=float) > 0.0
+        last_csp_date = str(raw_ili.dropna().index[-1]) if raw_ili.notna().any() else ""
+        last_ed_date = str(raw_ed.dropna().index[-1]) if raw_ed.notna().any() else ""
 
-        ili = _ar1_damp_tail(sub["ili_equiv_index"].reindex(idx), phi=0.92, clip_max=400.0) if "ili_equiv_index" in sub else np.zeros(n)
-        ed_r = _ar1_damp_tail(sub["ed_resp_pct"].reindex(idx), phi=0.93, clip_max=80.0) if "ed_resp_pct" in sub else np.zeros(n)
+        ili = _ar1_damp_tail(raw_ili, phi=0.92, clip_max=400.0)
+        ed_r, ed_base365 = _ar1_damp_tail_to_baseline(raw_ed, phi=0.93, clip_max=80.0)
         ed_w = _ar1_damp_tail(sub["ed_wait_min"].reindex(idx), phi=0.90, clip_max=600.0) if "ed_wait_min" in sub else np.zeros(n)
         # Strictly causal trailing 365-day rolling-median centered 24/7 Hospital ED respiratory surge
-        ed_base365 = pd.Series(ed_r).rolling(365, min_periods=45).median().bfill().to_numpy(dtype=float)
         ed_anom = np.maximum(0.0, ed_r - ed_base365)
         out[reg] = {
             "ili": ili,
@@ -720,6 +746,8 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
             "ed_wait_min": ed_w,
             "erviss_comp": erviss_arr.copy(),
             "clinical_avail": clinical_avail,
+            "last_csp_date": last_csp_date,
+            "last_ed_date": last_ed_date,
         }
     return out
 
@@ -1118,7 +1146,7 @@ def _compute_causal_ar_offset(
     ar_decay: float = 0.82,
     lead_shift: int = 0,
 ) -> np.ndarray:
-    """Strictly causal consolidated-SICO residual state calibration (uses [t-9-lead..t-2-lead] only)."""
+    """Strictly causal consolidated-SICO residual state calibration (uses [t-10-lead..t-3-lead] only, respecting 3-day SICO consolidation lag)."""
     n = len(deaths)
     if ar_alpha <= 0.0:
         return np.zeros(n, dtype=float)
@@ -1129,8 +1157,8 @@ def _compute_causal_ar_offset(
     last_state = 0.0
 
     for t in range(n):
-        if t <= last_cons_idx + 2 + lead_shift:
-            hi = max(0, t - 2 - lead_shift)
+        if t <= last_cons_idx + 3 + lead_shift:
+            hi = max(0, t - 3 - lead_shift)
             lo = max(0, hi - 7)
             win = raw_res[lo : hi + 1]
             valid = win[~np.isnan(win)]
@@ -1138,12 +1166,12 @@ def _compute_causal_ar_offset(
                 w = np.power(0.85, np.arange(len(valid) - 1, -1, -1))
                 state = float(np.dot(valid, w) / w.sum())
                 offsets[t] = ar_alpha * state * (ar_decay ** lead_shift)
-                if t == last_cons_idx + 2 + lead_shift:
+                if t == last_cons_idx + 3 + lead_shift:
                     last_state = state
             else:
                 offsets[t] = 0.0
         else:
-            lead = t - (last_cons_idx + 2)
+            lead = t - (last_cons_idx + 3)
             offsets[t] = ar_alpha * last_state * (ar_decay ** lead)
     return offsets
 
@@ -1582,12 +1610,17 @@ def fit_serfling_and_dlnm(
     pred_deaths = np.maximum(0.1, pred_base_dlnm + ar_offset)
     pred_excess = pred_deaths - baseline
 
-    # Preventable hazard excess (free of Monday/Sunday dow_adj and deterministic holiday calendar bumps)
-    exc_preventable = (pred_excess_dlnm + ar_offset) if use_multihazard_v3 else np.maximum(0.0, pred_excess_dlnm + ar_offset)
+    # Preventable hazard excess: strictly causal forward 3-day window WITHOUT peeking at ar_offset[t+1] or ar_offset[t+2]
+    ar_fwd_scale = 0.45 + 0.35 * float(ar_decay) + 0.20 * (float(ar_decay) ** 2)
+    ar_fwd = ar_offset * ar_fwd_scale
+    if use_multihazard_v3:
+        exc_for_artic = _forward_3d_signed(pred_excess_dlnm) + ar_fwd
+    else:
+        exc_for_artic = _forward_3d_burden(np.maximum(0.0, pred_excess_dlnm)) + np.maximum(0.0, ar_fwd)
     cal_mask = pre["tr_eff"] & pre["not_covid"] & pre["is_winter_m"]
 
     artic, raw_stress, knots = compute_artic_score(
-        exc_preventable,
+        exc_for_artic,
         baseline,
         pre["sigma_r"],
         w["tmin_c"],
@@ -1596,7 +1629,7 @@ def fit_serfling_and_dlnm(
         w["phenom_code"],
         elderly_pct=elderly_pct,
         cal_mask=cal_mask,
-        use_forward_window=True,
+        use_forward_window=False,
         signed_subfloor=use_multihazard_v3,
         meteo_weight=0.06,
     )
@@ -1635,15 +1668,15 @@ def fit_serfling_and_dlnm(
         artic_frio = s1["artic_frio"]
 
         elderly_share = float(np.clip(0.864 * ((elderly_pct / 23.5) ** 0.35), 0.68, 0.94))
-        ar_for_strata = ar_offset if use_multihazard_v3 else np.maximum(0.0, ar_offset)
-        exc_65p = (
+        ar_for_strata = ar_fwd if use_multihazard_v3 else np.maximum(0.0, ar_fwd)
+        exc_65p_dlnm = (
             1.16 * excess_cold
             + 1.05 * excess_phen
             + 1.08 * excess_aq
             + 1.14 * excess_flu
             + 1.05 * mild_relief
-            + 0.88 * ar_for_strata
         )
+        exc_65p = (_forward_3d_signed(exc_65p_dlnm) if use_multihazard_v3 else _forward_3d_burden(exc_65p_dlnm)) + 0.88 * ar_for_strata
         base_65p = np.maximum(0.15, baseline * elderly_share)
         pred_deaths_65p = np.maximum(0.05, pred_deaths * elderly_share + 0.12 * np.maximum(0.0, excess_cold))
         artic_65p, _, _ = compute_artic_score(
@@ -1656,19 +1689,19 @@ def fit_serfling_and_dlnm(
             w["phenom_code"],
             elderly_pct=elderly_pct,
             cal_mask=cal_mask,
-            use_forward_window=True,
+            use_forward_window=False,
             signed_subfloor=use_multihazard_v3,
             meteo_weight=0.06,
         )
 
-        exc_cr = (
+        exc_cr_dlnm = (
             1.15 * excess_cold
             + 0.95 * excess_phen
             + 1.30 * excess_aq
             + 1.22 * excess_flu
             + 1.00 * mild_relief
-            + 0.80 * ar_for_strata
         )
+        exc_cr = (_forward_3d_signed(exc_cr_dlnm) if use_multihazard_v3 else _forward_3d_burden(exc_cr_dlnm)) + 0.80 * ar_for_strata
         artic_cr, _, _ = compute_artic_score(
             exc_cr,
             np.maximum(0.15, 0.895 * baseline),
@@ -1679,7 +1712,7 @@ def fit_serfling_and_dlnm(
             w["phenom_code"],
             elderly_pct=elderly_pct,
             cal_mask=cal_mask,
-            use_forward_window=True,
+            use_forward_window=False,
             signed_subfloor=use_multihazard_v3,
             meteo_weight=0.06,
         )
@@ -1713,6 +1746,7 @@ def fit_serfling_and_dlnm(
         "excess_aq": excess_aq,
         "excess_flu": excess_flu,
         "mild_relief": mild_relief,
+        "ar_offset": ar_offset,
         "pure_cold_excess": pure_cold_excess,
         "artic": artic,
         "artic_65p": artic_65p,
@@ -1926,7 +1960,7 @@ def compute_national_models(
                 hw = 1.96 * np.sqrt(fit["phi_qp"] * np.maximum(pred_deaths, 0.25))
                 pred_lo = np.maximum(0.0, pred_deaths - hw)
                 pred_hi = pred_deaths + hw
-                champion_model = up.get("champion_family", "Hybrid-v4.2 (EB-DLNM+LGBM)")
+                champion_model = up.get("champion_family", "Hybrid-v4.4 (EB-DLNM+LGBM)")
             else:
                 pred_deaths = fit["pred_deaths"]
                 pred_excess = fit["pred_excess"]
@@ -1937,14 +1971,14 @@ def compute_national_models(
                 knots = tuple(fit["artic_knots"])
                 champion_model = up.get(
                     "champion_family",
-                    "EB-DLNM-v4.2" if u_pw > 0.0 else "DLNM-v4.2-MultiStrata",
+                    "EB-DLNM-v4.4" if u_pw > 0.0 else "DLNM-v4.4-MultiStrata",
                 )
 
             uls_results[uid] = {
                 "meta": u,
                 "bias_c": bias_c,
                 "champion_model": champion_model,
-                "link_mode": "eb_v4" if u_pw > 0.0 else "additive_v4",
+                "link_mode": "eb_v44" if u_pw > 0.0 else "additive_v44",
                 "tuned_lambda": u_lam,
                 "tuned_prior_weight": u_pw,
                 "tuned_ar_alpha": u_ar,
@@ -1964,6 +1998,8 @@ def compute_national_models(
                 "excess_phen": fit["excess_phen"],
                 "excess_aq": fit["excess_aq"],
                 "excess_flu": fit["excess_flu"],
+                "mild_relief": fit["mild_relief"],
+                "ar_offset": fit["ar_offset"],
                 "artic": artic,
                 "artic_65p": fit["artic_65p"],
                 "artic_cr": fit["artic_cr"],
@@ -2025,8 +2061,8 @@ def compute_national_models(
             dist_results[did] = {
                 "meta": d,
                 "bias_c": 0.0,
-                "champion_model": "EB-DLNM-v4.2" if d_pw > 0.0 else "DLNM-v4.2-MultiStrata",
-                "link_mode": "eb_v42" if d_pw > 0.0 else "additive_v42",
+                "champion_model": "EB-DLNM-v4.4" if d_pw > 0.0 else "DLNM-v4.4-MultiStrata",
+                "link_mode": "eb_v44" if d_pw > 0.0 else "additive_v44",
                 "tuned_lambda": 160.0 if is_island_d else ridge_lambda,
                 "tuned_prior_weight": d_pw,
                 "tuned_ar_alpha": 0.25,
@@ -2046,6 +2082,8 @@ def compute_national_models(
                 "excess_phen": fit["excess_phen"],
                 "excess_aq": fit["excess_aq"],
                 "excess_flu": fit["excess_flu"],
+                "mild_relief": fit["mild_relief"],
+                "ar_offset": fit["ar_offset"],
                 "artic": fit["artic"],
                 "artic_65p": fit["artic_65p"],
                 "artic_cr": fit["artic_cr"],
@@ -2092,11 +2130,27 @@ def compute_national_models(
                 "phenom_code": phen_w.tolist(),
             }
 
+        nat_resp_meta = resp_by_reg.get("Nacional", {})
+        aq_fc_end = ""
+        try:
+            r_aq_end = conn.execute("SELECT MAX(date) AS dmax FROM air_quality_daily").fetchone()
+            aq_fc_end = str(r_aq_end["dmax"] or "") if r_aq_end else ""
+        except Exception:
+            pass
+
         return {
             "generated_at": utc_now_iso(),
             "today_date": today_str,
             "today_idx": today_idx,
             "provisional_cutoff_date": cons_cutoff,
+            "data_cutoffs": {
+                "today_date": today_str,
+                "sico_consolidated_date": cons_cutoff,
+                "sns_ed_csh_date": str(nat_resp_meta.get("last_ed_date", "")),
+                "sns_csp_ili_date": str(nat_resp_meta.get("last_csp_date", "")),
+                "weather_forecast_end_date": dates[-1] if dates else today_str,
+                "aq_forecast_end_date": aq_fc_end,
+            },
             "provisional_mask": provisional_mask.tolist(),
             "dates": dates,
             "is_forecast": is_fc.tolist(),
@@ -2216,6 +2270,8 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                     "excess_phen": np.round(r["excess_phen"][win_start:], 2).tolist(),
                     "excess_aq": np.round(exc_aq_arr[win_start:], 2).tolist(),
                     "excess_flu": np.round(r["excess_flu"][win_start:], 2).tolist(),
+                    "mild_relief": np.round(r.get("mild_relief", np.zeros(n_dates))[win_start:], 2).tolist(),
+                    "ar_offset": np.round(r.get("ar_offset", np.zeros(n_dates))[win_start:], 2).tolist(),
                     "tmin_c": np.round(r["weather"]["tmin_c"][win_start:], 1).tolist(),
                     "tmax_c": np.round(r["weather"]["tmax_c"][win_start:], 1).tolist(),
                     "tapp_min_c": np.round(r["weather"]["tapp_min_c"][win_start:], 1).tolist(),
@@ -2245,6 +2301,7 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
         "today_date": state["today_date"],
         "today_idx": state["today_idx"],
         "provisional_cutoff_date": state.get("provisional_cutoff_date", ""),
+        "data_cutoffs": state.get("data_cutoffs", {}),
         "dates": dates,
         "is_forecast": state["is_forecast"],
         "win_start": win_start,

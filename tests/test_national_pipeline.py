@@ -182,4 +182,6 @@ def test_nwp_hindcast_validation_artifact():
         assert data["by_lead_days"][k]["n_uls"] == 41
         assert data["by_lead_days"][k]["national_roc_auc_15pct"] > 0.80
     res = data["clinical_outage_resilience_2023_2026"]
-    assert res["mean_rmse_failover_v43"] < res["mean_rmse_baseline"]
+    assert res["mean_rmse_failover_v44"] < res["mean_rmse_baseline"]
+    assert "ex_post_reanalysis_ref" in data
+    assert data["publication_latencies_days"]["sico_consolidated"] == 3

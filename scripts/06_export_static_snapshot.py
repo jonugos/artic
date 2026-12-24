@@ -35,13 +35,22 @@ def main() -> None:
 
     dossiers = {}
     histories = {}
-    latest_season = ov["seasons"][-1] if ov.get("seasons") else "2026-2027"
+    seasons_to_export = ov.get("seasons", ["2026-2027"])[-5:]
+    latest_season = seasons_to_export[-1] if seasons_to_export else "2026-2027"
     for uid in ov["uls"].keys():
         dossiers[f"uls::{uid}"] = client.get(f"/api/region/uls/{uid}").json()
-        histories[f"uls::{uid}"] = client.get(f"/api/history/uls/{uid}?season={latest_season}").json()
+        for sn in seasons_to_export:
+            h_obj = client.get(f"/api/history/uls/{uid}?season={sn}").json()
+            histories[f"uls::{uid}::{sn}"] = h_obj
+            if sn == latest_season:
+                histories[f"uls::{uid}"] = h_obj
     for did in ov["districts"].keys():
         dossiers[f"district::{did}"] = client.get(f"/api/region/district/{did}").json()
-        histories[f"district::{did}"] = client.get(f"/api/history/district/{did}?season={latest_season}").json()
+        for sn in seasons_to_export:
+            h_obj = client.get(f"/api/history/district/{did}?season={sn}").json()
+            histories[f"district::{did}::{sn}"] = h_obj
+            if sn == latest_season:
+                histories[f"district::{did}"] = h_obj
 
     (out_dir / "static_api" / "dossiers.json").write_text(json.dumps(dossiers, ensure_ascii=False), encoding="utf-8")
     (out_dir / "static_api" / "histories.json").write_text(json.dumps(histories, ensure_ascii=False), encoding="utf-8")

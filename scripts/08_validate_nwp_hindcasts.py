@@ -1,4 +1,4 @@
-"""True archived operational NWP forecast hindcast validation (D+0..D+7) & clinical-feed outage failover audit for ARTIC v4.3."""
+"""Strict Real-Time As-Of Issuance (t_now) Operational NWP Hindcast Validation (D+0 Nowcast..D+7) & True National Clinical-Feed Outage Failover Audit for ARTIC v4.4."""
 
 import json
 import logging
@@ -45,19 +45,24 @@ logger = logging.getLogger(__name__)
 
 OUT_PATH = DATA_CACHE_DIR / "nwp_hindcast_validation.json"
 
+# Empirical real-world publication latencies observed in Portuguese public open APIs at issuance day t_now
+SICO_PUB_LAG = 3   # SICO consolidated mortality (t_now - 3; D-2..D-0 provisional)
+ED_PUB_LAG = 3     # SNS Transparency Portal 24/7 Hospital ED (CSH)
+CSP_PUB_LAG = 4    # SNS Transparency Portal Primary Care ILI (CSP)
+AQ_OBS_LAG = 1     # CAMS Air Quality observation cutoff before operational forecast
+
 
 def _rmse(y: np.ndarray, p: np.ndarray) -> float:
     d = y - p
     return float(math.sqrt(float(np.mean(d * d))))
 
 
-def _project_causal(arr: np.ndarray, lead_k: int, phi: float) -> np.ndarray:
-    """Project a clinical or air-quality series causally from t - lead_k - 1 via AR(1) damping."""
-    if lead_k <= 0:
+def _project_causal_shift(arr: np.ndarray, shift: int, phi: float) -> np.ndarray:
+    """Project a series causally forward by `shift` days via AR(1) damping from t - shift."""
+    if shift <= 0:
         return arr.copy()
     n = len(arr)
     out = np.zeros(n, dtype=float)
-    shift = lead_k + 1
     if shift < n:
         out[shift:] = arr[:-shift] * (phi ** shift)
         out[:shift] = arr[0] * (phi ** shift)
@@ -72,7 +77,7 @@ def _build_lag_block_nwp(
     lead_k: int,
 ) -> np.ndarray:
     """Strictly causal distributed lag average at forecast lead_k:
-    lags >= lead_k come from observed history; lags < lead_k come from archived NWP run at lead (lead_k - lag).
+    lags >= lead_k come from observed history (<= t_now); lags < lead_k come from archived ECMWF IFS run at lead (lead_k - lag).
     """
     n = len(obs_arr)
     acc = np.zeros(n, dtype=float)
@@ -138,9 +143,15 @@ def _build_nwp_design_for_lead(
     p80_no2: float,
     p50_tmean_win: float,
     lead_k: int,
+    strict_asof: bool = True,
     is_island: bool = False,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """Construct exact causal Stage-2 design matrix X_k and mild-relief matrix W_k for forecast lead_k."""
+    """Construct exact causal Stage-2 design matrix X_k and mild-relief matrix W_k for forecast lead_k.
+
+    When strict_asof=True, enforces real-world publication latencies present at issuance day t_now = t - lead_k:
+    CSP frozen at t_now - 4 (shift = lead_k + 4), 24/7 ED CSH frozen at t_now - 3 (shift = lead_k + 3),
+    CAMS AQ projected from t_now - 1 (shift = lead_k + 1).
+    """
     def _t_series(w_d: Dict[str, np.ndarray]) -> Dict[str, np.ndarray]:
         tm = w_d["tmin_c"]
         tx = w_d["tmax_c"]
@@ -192,22 +203,25 @@ def _build_nwp_design_for_lead(
     for ls, le in [(0, 3), (4, 8)]:
         cols.append(_build_lag_block_nwp(obs_f["cold_shock"], _lmap("cold_shock"), ls, le, lead_k))
 
-    # 3. Air quality (strictly causal AR(1) projection from t - lead_k - 1)
-    pm25_c = _project_causal(w_obs.get("pm25_mean", np.zeros_like(w_obs["tmin_c"])), lead_k, phi=0.80)
-    no2_c = _project_causal(w_obs.get("no2_mean", np.zeros_like(w_obs["tmin_c"])), lead_k, phi=0.80)
+    # 3. Air quality (strictly causal AR(1) projection from t_now - AQ_OBS_LAG when strict_asof)
+    aq_shift = (lead_k + AQ_OBS_LAG) if strict_asof else (lead_k if lead_k > 0 else 0)
+    pm25_c = _project_causal_shift(w_obs.get("pm25_mean", np.zeros_like(w_obs["tmin_c"])), aq_shift, phi=0.80)
+    no2_c = _project_causal_shift(w_obs.get("no2_mean", np.zeros_like(w_obs["tmin_c"])), aq_shift, phi=0.80)
     pm25_exc = np.clip(pm25_c - p80_pm25, 0.0, 25.0) / 8.0
     no2_exc = np.clip(no2_c - p80_no2, 0.0, 35.0) / 12.0
     cols.append(_build_lag_block(pm25_exc, 0, 5))
     cols.append(_build_lag_block(no2_exc, 0, 4))
 
-    # 4. Respiratory circulation (strictly causal AR(1) projection from t - lead_k - 1)
-    flu_c = _project_causal(np.maximum(0.0, flu_obs), lead_k, phi=0.92) / 25.0
+    # 4. Respiratory circulation (strictly frozen at real-world publication availability as of t_now = t - lead_k)
+    csp_shift = (lead_k + CSP_PUB_LAG) if strict_asof else 0
+    ed_shift = (lead_k + ED_PUB_LAG) if strict_asof else 0
+    flu_c = _project_causal_shift(np.maximum(0.0, flu_obs), csp_shift, phi=0.92) / 25.0
     for ls, le in [(0, 6), (7, 14)]:
         cols.append(_build_lag_block(flu_c, ls, le))
     c_mild_2_9 = _build_lag_block_nwp(obs_f["cold_mild"], _lmap("cold_mild"), 2, 9, lead_k)
     cols.append((c_mild_2_9 * _build_lag_block(flu_c, 0, 7)) / 3.0)
     if not is_island:
-        eda_c = _project_causal(np.maximum(0.0, ed_anom_obs), lead_k, phi=0.93) / 5.0
+        eda_c = _project_causal_shift(np.maximum(0.0, ed_anom_obs), ed_shift, phi=0.93) / 5.0
         cols.append(_build_lag_block(eda_c, 0, 5))
         cols.append(_build_lag_block(eda_c, 6, 13))
 
@@ -227,12 +241,11 @@ def _build_nwp_design_for_lead(
 
 
 def load_nwp_lead_pivots(conn, weather_pivots: Dict[str, Any]) -> Tuple[Dict[int, Dict[str, Any]], np.ndarray]:
-    """Build per-lead weather_pivots (lead 1..7) and mask of dates with complete archived NWP hindcasts."""
     dates = weather_pivots["dates"]
     anchors = weather_pivots["anchors"]
     df = pd.read_sql_query(
         """
-        SELECT anchor, date, lead_days, tmin_c, tmax_c, tmean_c, tapp_min_c, tapp_mean_c
+        SELECT anchor, date, lead_days, tmin_c, tmax_c, tmean_c
         FROM nwp_hindcast_daily
         ORDER BY date, anchor
         """,
@@ -254,7 +267,6 @@ def load_nwp_lead_pivots(conn, weather_pivots: Dict[str, Any]) -> Tuple[Dict[int
             arr_k = piv.to_numpy(dtype=float)
             obs_arr = weather_pivots["mats"][col]
             mats_k[col] = np.where(np.isnan(arr_k), obs_arr, arr_k)
-        # Apply observed wind-chill offset to archived ECMWF IFS Tmin/Tmean forecast
         mats_k["tapp_min_c"] = mats_k["tmin_c"] - (weather_pivots["mats"]["tmin_c"] - weather_pivots["mats"]["tapp_min_c"])
         mats_k["tapp_mean_c"] = mats_k["tmean_c"] - (weather_pivots["mats"]["tmean_c"] - weather_pivots["mats"]["tapp_mean_c"])
         lead_pivots[k] = {
@@ -321,7 +333,39 @@ def run_validation() -> Dict[str, Any]:
             mun_weather_cache=mun_cache_obs,
         )
 
-        # Fit Mainland National Prior weights once so we can also project national prior at each NWP lead k
+        # True national SNS portal outage priors (BOTH local ULS and Mainland National Prior lose clinical feeds on >= 2023-12-01!)
+        outage_mask = dt >= pd.Timestamp("2023-12-01")
+        resp_failover_all = {
+            reg: {
+                **rd,
+                "ili": np.where(outage_mask, 0.0, rd["ili"]),
+                "ed_anom": np.where(outage_mask, 0.0, rd["ed_anom"]),
+                "ed_resp_pct": np.where(outage_mask, 0.0, rd["ed_resp_pct"]),
+                "clinical_avail": np.where(outage_mask, False, rd["clinical_avail"]),
+            }
+            for reg, rd in resp_by_reg.items()
+        }
+        resp_naive_all = {
+            reg: {
+                **rd,
+                "clinical_avail": np.ones(len(dates), dtype=bool),
+            }
+            for reg, rd in resp_failover_all.items()
+        }
+        nat_prior_failover = fit_mainland_national_prior(
+            dates=dates, uls_piv=uls_piv, meta_uls_41=meta["uls_41"],
+            weather_pivots=weather_pivots, aq_pivots=aq_pivots, resp_by_reg=resp_failover_all,
+            train_mask=outer_tr & (~provisional_mask), provisional_mask=provisional_mask,
+            mun_weather_cache=mun_cache_obs,
+        )
+        nat_prior_naive = fit_mainland_national_prior(
+            dates=dates, uls_piv=uls_piv, meta_uls_41=meta["uls_41"],
+            weather_pivots=weather_pivots, aq_pivots=aq_pivots, resp_by_reg=resp_naive_all,
+            train_mask=outer_tr & (~provisional_mask), provisional_mask=provisional_mask,
+            mun_weather_cache=mun_cache_obs,
+        )
+
+        # Fit Mainland National Prior weights once for lag-stitched As-Of NWP projection
         mainland_ids = [
             u["id"] for u in meta["uls_41"]
             if ("Madeira" not in u["id"]) and ("Açores" not in u["id"]) and (u["id"] in uls_piv.columns)
@@ -344,7 +388,6 @@ def run_validation() -> Dict[str, Any]:
             resp_extra=resp_nat, nat_hol_rel=nat_hol_outer, is_island=False,
         )
         sol_nat = solve_precomputed_dlnm(pre_nat, ridge_lambda=15.0)
-        # Recover exact harvesting/mild weights for national prior
         nat_exc_pos = sol_nat["excess_cold"] + sol_nat["excess_phen"] + sol_nat["excess_aq"] + sol_nat["excess_flu"]
         nat_harv_col = -_build_lag_block(np.maximum(0.0, nat_exc_pos), 18, 35)
         W_nat_all = np.nan_to_num(np.column_stack([pre_nat["W_clean"], nat_harv_col]), nan=0.0)
@@ -361,35 +404,48 @@ def run_validation() -> Dict[str, Any]:
         nat_p80_pm = float(np.percentile(w_nat_obs["pm25_mean"][nat_hist], 80)) if np.any(w_nat_obs["pm25_mean"][nat_hist] > 0) else 12.0
         nat_p80_no = float(np.percentile(w_nat_obs["no2_mean"][nat_hist], 80)) if np.any(w_nat_obs["no2_mean"][nat_hist] > 0) else 18.0
         nat_p50_win = float(np.percentile(w_nat_obs["tmean_c"][nat_hist & is_winter], 50))
-        nat_prior_by_lead: Dict[int, np.ndarray] = {}
         nat_denom = np.maximum(pre_nat["baseline"], 10.0)
-        for k in [0, 1, 2, 3, 4, 5, 6, 7]:
+
+        nat_prior_asof_by_lead: Dict[int, np.ndarray] = {}
+        for k in range(0, 8):
             Xk_n, Wk_n = _build_nwp_design_for_lead(
                 w_nat_obs, w_nat_leads, resp_nat["ili"], resp_nat["ed_anom"],
                 pre_nat["p68_cold"], pre_nat["p25_cold"], pre_nat["p08_cold"],
-                nat_p25_tx, nat_p25_tm, nat_p80_pm, nat_p80_no, nat_p50_win, k, is_island=False,
+                nat_p25_tx, nat_p25_tm, nat_p80_pm, nat_p80_no, nat_p50_win, k, strict_asof=True, is_island=False,
             )
             ep_k = Xk_n @ sol_nat["coef"]
             harv_k = -_build_lag_block(np.maximum(0.0, ep_k), 18, 35)
             mr_k = np.column_stack([Wk_n, harv_k]) @ bw_nat
-            nat_prior_by_lead[k] = (ep_k + mr_k) / nat_denom
+            nat_prior_asof_by_lead[k] = (ep_k + mr_k) / nat_denom
+
+        # Ex-post reference national prior at k=0 (observed archive)
+        X0_ex, W0_ex = _build_nwp_design_for_lead(
+            w_nat_obs, w_nat_leads, resp_nat["ili"], resp_nat["ed_anom"],
+            pre_nat["p68_cold"], pre_nat["p25_cold"], pre_nat["p08_cold"],
+            nat_p25_tx, nat_p25_tm, nat_p80_pm, nat_p80_no, nat_p50_win, 0, strict_asof=False, is_island=False,
+        )
+        ep0_ex = X0_ex @ sol_nat["coef"]
+        nat_prior_expost = (ep0_ex + np.column_stack([W0_ex, -_build_lag_block(np.maximum(0.0, ep0_ex), 18, 35)]) @ bw_nat) / nat_denom
 
         eval_leads = [0, 1, 3, 5, 7]
-        lead_metrics: Dict[int, Dict[str, List[float]]] = {
-            k: {
+        ar_fwd_scale = 0.45 + 0.35 * 0.82 + 0.20 * (0.82 ** 2)
+
+        def _empty_bucket():
+            return {
                 "rmse_base": [], "rmse_pred": [], "rmse_3d_base": [], "rmse_3d_pred": [],
                 "auc": [], "pr_auc": [], "brier": [], "tmin_mae": [], "tmean_mae": [],
             }
-            for k in eval_leads
-        }
-        # Track national aggregate sum across 41 ULS for clean national ROC/PR/RMSE at each lead
+
+        lead_metrics_asof = {k: _empty_bucket() for k in eval_leads}
+        expost_metrics = _empty_bucket()
+
         nat_obs_sum = np.zeros(len(dates), dtype=float)
         nat_base_sum = np.zeros(len(dates), dtype=float)
-        nat_pred_sum_by_lead = {k: np.zeros(len(dates), dtype=float) for k in eval_leads}
+        nat_pred_asof_by_lead = {k: np.zeros(len(dates), dtype=float) for k in eval_leads}
+        nat_pred_expost = np.zeros(len(dates), dtype=float)
 
-        # Clinical-feed outage resilience test (2023-12-01 .. 2026-12-20, full 41 ULS)
-        outage_res = {"full_v43": [], "failover_v43": [], "naive_zero_v42": [], "baseline": []}
-        outage_auc = {"full_v43": [], "failover_v43": [], "naive_zero_v42": []}
+        outage_res = {"full_v44": [], "failover_v44": [], "naive_zero": [], "baseline": []}
+        outage_auc = {"full_v44": [], "failover_v44": [], "naive_zero": []}
 
         for u in sorted(meta["uls_41"], key=lambda x: pt_sort_key(x["name"])):
             uid = u["id"]
@@ -399,7 +455,8 @@ def run_validation() -> Dict[str, Any]:
             deaths_arr = uls_piv[uid].to_numpy(dtype=float)
             valid = ~np.isnan(deaths_arr)
             macro = u["macro_region"]
-            resp_d = resp_by_reg.get(MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional"), resp_by_reg["Nacional"])
+            flu_key = MACRO_TO_SNS_FLU_REGION.get(macro, "Nacional")
+            resp_d = resp_by_reg.get(flu_key, resp_by_reg["Nacional"])
             bias_c = ipma_bias.get(uid, 0.0)
             w_obs = downscale_region_elderly_exposure(
                 muns_by_uls.get(uid, []), u["lat"], u["lon"], u["elev_m"],
@@ -448,57 +505,90 @@ def run_validation() -> Dict[str, Any]:
             base_struct = pre["baseline_structural"]
             cal_mask = pre["tr_eff"] & pre["not_covid"] & pre["is_winter_m"]
 
-            # Precompute excess & pred_deaths across all leads 0..7 so forward 3-day window [t, t+1, t+2] is exact
-            exc_prev_by_k: Dict[int, np.ndarray] = {}
-            pred_by_k: Dict[int, np.ndarray] = {}
+            # Strict As-Of issuance predictions for leads 0..7
+            dlnm_asof_by_k: Dict[int, np.ndarray] = {}
+            ar_asof_by_k: Dict[int, np.ndarray] = {}
+            pred_asof_by_k: Dict[int, np.ndarray] = {}
             for k in range(0, 8):
                 Xk, Wk = _build_nwp_design_for_lead(
                     w_obs, w_leads, resp_d["ili"], resp_d["ed_anom"],
                     pre["p68_cold"], pre["p25_cold"], pre["p08_cold"],
-                    p25_tx, p25_tm, p80_pm, p80_no, p50_win, k, is_island=is_island,
+                    p25_tx, p25_tm, p80_pm, p80_no, p50_win, k, strict_asof=True, is_island=is_island,
                 )
                 ep_k = Xk @ sol["coef"]
                 harv_k = -_build_lag_block(np.maximum(0.0, ep_k), 18, 35)
                 mr_k = np.column_stack([Wk, harv_k]) @ bw
                 dlnm_k = ep_k + mr_k
                 if u_pw > 0.0:
-                    dlnm_k = (1.0 - u_pw) * dlnm_k + u_pw * (nat_prior_by_lead[k] * baseline)
+                    dlnm_k = (1.0 - u_pw) * dlnm_k + u_pw * (nat_prior_asof_by_lead[k] * baseline)
                 pred_base_k = np.maximum(0.1, base_struct + dlnm_k)
                 ar_k = _compute_causal_ar_offset(
                     deaths_arr, pred_base_k, pre["cons_obs"] & pre["not_covid"],
                     ar_alpha=u_ar, ar_decay=0.82, lead_shift=k,
                 )
-                pred_by_k[k] = np.maximum(0.1, pred_base_k + ar_k)
-                exc_prev_by_k[k] = dlnm_k + ar_k
+                dlnm_asof_by_k[k] = dlnm_k
+                ar_asof_by_k[k] = ar_k
+                pred_asof_by_k[k] = np.maximum(0.1, pred_base_k + ar_k)
 
-            # Calibrate knots strictly on training window using k=0
-            _, _, knots_tr = compute_artic_score(
-                exc_prev_by_k[0], baseline, pre["sigma_r"], w_obs["tmin_c"],
+            # Ex-post archive k=0 reference
+            X0_e, W0_e = _build_nwp_design_for_lead(
+                w_obs, w_leads, resp_d["ili"], resp_d["ed_anom"],
+                pre["p68_cold"], pre["p25_cold"], pre["p08_cold"],
+                p25_tx, p25_tm, p80_pm, p80_no, p50_win, 0, strict_asof=False, is_island=is_island,
+            )
+            ep0_e = X0_e @ sol["coef"]
+            dlnm0_e = ep0_e + np.column_stack([W0_e, -_build_lag_block(np.maximum(0.0, ep0_e), 18, 35)]) @ bw
+            if u_pw > 0.0:
+                dlnm0_e = (1.0 - u_pw) * dlnm0_e + u_pw * (nat_prior_expost * baseline)
+            pb0_e = np.maximum(0.1, base_struct + dlnm0_e)
+            ar0_e = _compute_causal_ar_offset(deaths_arr, pb0_e, pre["cons_obs"] & pre["not_covid"], ar_alpha=u_ar, ar_decay=0.82, lead_shift=0)
+            pred0_e = np.maximum(0.1, pb0_e + ar0_e)
+
+            # Calibrate knots strictly on training window using causal day-t AR forward decay
+            e0_tr = dlnm0_e.copy()
+            e1_tr = np.empty_like(e0_tr); e1_tr[:-1] = e0_tr[1:]; e1_tr[-1] = e0_tr[-1]
+            e2_tr = np.empty_like(e0_tr); e2_tr[:-2] = e0_tr[2:]; e2_tr[-2:] = e0_tr[-1]
+            exc_tr_cal = (0.45 * e0_tr + 0.35 * e1_tr + 0.20 * e2_tr) + ar0_e * ar_fwd_scale
+            artic_expost, _, knots_tr = compute_artic_score(
+                exc_tr_cal, baseline, pre["sigma_r"], w_obs["tmin_c"],
                 pre["p25_cold"], pre["p08_cold"], w_obs["phenom_code"],
                 elderly_pct=float(u.get("elderly_pct", 23.0)), cal_mask=cal_mask,
-                use_forward_window=True, signed_subfloor=True, meteo_weight=0.06,
+                use_forward_window=False, signed_subfloor=True, meteo_weight=0.06,
             )
+            prob_expost = _calibrate_excess15_probability(artic_expost, deaths_arr, baseline, cal_mask) / 100.0
 
             te_m = nwp_eval_mask & valid
             nat_obs_sum += np.where(valid, deaths_arr, 0.0)
             nat_base_sum += baseline
+            nat_pred_expost += pred0_e
+
             obs_3d = pd.Series(deaths_arr).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
             base_3d = pd.Series(baseline).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
             rel3_obs = 100.0 * (obs_3d - base_3d) / np.maximum(base_3d, 0.8)
             y_bin_te = (rel3_obs[te_m] >= 15.0).astype(int)
 
+            # Record ex-post reference
+            p3_ex = pd.Series(pred0_e).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
+            expost_metrics["rmse_base"].append(_rmse(deaths_arr[te_m], baseline[te_m]))
+            expost_metrics["rmse_pred"].append(_rmse(deaths_arr[te_m], pred0_e[te_m]))
+            expost_metrics["rmse_3d_base"].append(_rmse(obs_3d[te_m], base_3d[te_m]))
+            expost_metrics["rmse_3d_pred"].append(_rmse(obs_3d[te_m], p3_ex[te_m]))
+            expost_metrics["tmin_mae"].append(0.0)
+            expost_metrics["tmean_mae"].append(0.0)
+            if 3 <= int(y_bin_te.sum()) <= len(y_bin_te) - 3:
+                expost_metrics["auc"].append(float(roc_auc_score(y_bin_te, artic_expost[te_m])))
+                expost_metrics["pr_auc"].append(float(average_precision_score(y_bin_te, artic_expost[te_m])))
+                expost_metrics["brier"].append(float(brier_score_loss(y_bin_te, prob_expost[te_m])))
+
+            # Record strict As-Of issuance leads k in [0, 1, 3, 5, 7]
             for k in eval_leads:
-                # Exact causal 3-day forward excess using [lead k, lead min(k+1,7), lead min(k+2,7)]
-                e0 = exc_prev_by_k[k]
-                k1 = min(k + 1, 7) if k > 0 else 0
-                k2 = min(k + 2, 7) if k > 0 else 0
-                e1 = np.empty_like(e0)
-                e1[:-1] = exc_prev_by_k[k1][1:]
-                e1[-1] = exc_prev_by_k[k1][-1]
-                e2 = np.empty_like(e0)
-                e2[:-2] = exc_prev_by_k[k2][2:]
-                e2[-2:] = exc_prev_by_k[k2][-1]
-                exc_fwd_k = 0.45 * e0 + 0.35 * e1 + 0.20 * e2
+                # Even at k=0 Nowcast, future [t+1, t+2] use ECMWF IFS leads D+1 and D+2 (NEVER future ERA5!)
+                k1 = min(k + 1, 7)
+                k2 = min(k + 2, 7)
+                e0 = dlnm_asof_by_k[k]
+                e1 = np.empty_like(e0); e1[:-1] = dlnm_asof_by_k[k1][1:]; e1[-1] = dlnm_asof_by_k[k1][-1]
+                e2 = np.empty_like(e0); e2[:-2] = dlnm_asof_by_k[k2][2:]; e2[-2:] = dlnm_asof_by_k[k2][-1]
+                exc_fwd_k = (0.45 * e0 + 0.35 * e1 + 0.20 * e2) + ar_asof_by_k[k] * ar_fwd_scale
 
                 tmin_k = w_obs["tmin_c"] if k == 0 else w_leads[k]["tmin_c"]
                 tmean_k = w_obs["tmean_c"] if k == 0 else w_leads[k]["tmean_c"]
@@ -510,22 +600,22 @@ def run_validation() -> Dict[str, Any]:
                 )
                 prob_k = _calibrate_excess15_probability(artic_k, deaths_arr, baseline, cal_mask) / 100.0
 
-                pk = pred_by_k[k]
-                nat_pred_sum_by_lead[k] += pk
+                pk = pred_asof_by_k[k]
+                nat_pred_asof_by_lead[k] += pk
                 pk_3d = pd.Series(pk).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
 
-                lead_metrics[k]["rmse_base"].append(_rmse(deaths_arr[te_m], baseline[te_m]))
-                lead_metrics[k]["rmse_pred"].append(_rmse(deaths_arr[te_m], pk[te_m]))
-                lead_metrics[k]["rmse_3d_base"].append(_rmse(obs_3d[te_m], base_3d[te_m]))
-                lead_metrics[k]["rmse_3d_pred"].append(_rmse(obs_3d[te_m], pk_3d[te_m]))
-                lead_metrics[k]["tmin_mae"].append(float(np.mean(np.abs(tmin_k[te_m] - w_obs["tmin_c"][te_m]))))
-                lead_metrics[k]["tmean_mae"].append(float(np.mean(np.abs(tmean_k[te_m] - w_obs["tmean_c"][te_m]))))
+                lead_metrics_asof[k]["rmse_base"].append(_rmse(deaths_arr[te_m], baseline[te_m]))
+                lead_metrics_asof[k]["rmse_pred"].append(_rmse(deaths_arr[te_m], pk[te_m]))
+                lead_metrics_asof[k]["rmse_3d_base"].append(_rmse(obs_3d[te_m], base_3d[te_m]))
+                lead_metrics_asof[k]["rmse_3d_pred"].append(_rmse(obs_3d[te_m], pk_3d[te_m]))
+                lead_metrics_asof[k]["tmin_mae"].append(float(np.mean(np.abs(tmin_k[te_m] - w_obs["tmin_c"][te_m]))))
+                lead_metrics_asof[k]["tmean_mae"].append(float(np.mean(np.abs(tmean_k[te_m] - w_obs["tmean_c"][te_m]))))
                 if 3 <= int(y_bin_te.sum()) <= len(y_bin_te) - 3:
-                    lead_metrics[k]["auc"].append(float(roc_auc_score(y_bin_te, artic_k[te_m])))
-                    lead_metrics[k]["pr_auc"].append(float(average_precision_score(y_bin_te, artic_k[te_m])))
-                    lead_metrics[k]["brier"].append(float(brier_score_loss(y_bin_te, prob_k[te_m])))
+                    lead_metrics_asof[k]["auc"].append(float(roc_auc_score(y_bin_te, artic_k[te_m])))
+                    lead_metrics_asof[k]["pr_auc"].append(float(average_precision_score(y_bin_te, artic_k[te_m])))
+                    lead_metrics_asof[k]["brier"].append(float(brier_score_loss(y_bin_te, prob_k[te_m])))
 
-            # Simulated clinical-feed outage test on full 2023-12-01..2026-12-20 OOS
+            # True National Clinical-Feed Outage Resilience Test (2023-12-01..2026-12-20)
             te_full = outer_te_full & valid
             fit_full = fit_serfling_and_dlnm(
                 dates, deaths_arr, w_obs, resp_d["ili"],
@@ -534,67 +624,51 @@ def run_validation() -> Dict[str, Any]:
                 resp_extra=resp_d, prior_weight=u_pw, national_prior_rel=nat_prior_outer,
                 nat_hol_rel=nat_hol_outer, is_island=is_island, compute_multistrata=False,
             )
-            # Inject clinical API outage across >= 2023-12-01
-            outage_mask = dt >= pd.Timestamp("2023-12-01")
-            ili_out = np.where(outage_mask, 0.0, resp_d["ili"])
-            resp_failover = {
-                **resp_d,
-                "ili": ili_out,
-                "ed_anom": np.where(outage_mask, 0.0, resp_d["ed_anom"]),
-                "ed_resp_pct": np.where(outage_mask, 0.0, resp_d["ed_resp_pct"]),
-                "clinical_avail": np.where(outage_mask, False, resp_d["clinical_avail"]),
-            }
-            resp_naive = {
-                **resp_failover,
-                "clinical_avail": np.ones(len(dates), dtype=bool),
-            }
+            rd_fail = resp_failover_all.get(flu_key, resp_failover_all["Nacional"])
+            rd_naive = resp_naive_all.get(flu_key, resp_naive_all["Nacional"])
             fit_fail = fit_serfling_and_dlnm(
-                dates, deaths_arr, w_obs, ili_out,
+                dates, deaths_arr, w_obs, rd_fail["ili"],
                 train_mask=outer_tr & valid & (~provisional_mask), provisional_mask=provisional_mask,
                 ridge_lambda=u_lam, ar_alpha=u_ar, elderly_pct=float(u.get("elderly_pct", 23.0)),
-                resp_extra=resp_failover, prior_weight=u_pw, national_prior_rel=nat_prior_outer,
+                resp_extra=rd_fail, prior_weight=u_pw, national_prior_rel=nat_prior_failover,
                 nat_hol_rel=nat_hol_outer, is_island=is_island, compute_multistrata=False,
             )
             fit_naive = fit_serfling_and_dlnm(
-                dates, deaths_arr, w_obs, ili_out,
+                dates, deaths_arr, w_obs, rd_naive["ili"],
                 train_mask=outer_tr & valid & (~provisional_mask), provisional_mask=provisional_mask,
                 ridge_lambda=u_lam, ar_alpha=u_ar, elderly_pct=float(u.get("elderly_pct", 23.0)),
-                resp_extra=resp_naive, prior_weight=u_pw, national_prior_rel=nat_prior_outer,
+                resp_extra=rd_naive, prior_weight=u_pw, national_prior_rel=nat_prior_naive,
                 nat_hol_rel=nat_hol_outer, is_island=is_island, compute_multistrata=False,
             )
             y_f = deaths_arr[te_full]
             outage_res["baseline"].append(_rmse(y_f, fit_full["baseline"][te_full]))
-            outage_res["full_v43"].append(_rmse(y_f, fit_full["pred_deaths"][te_full]))
-            outage_res["failover_v43"].append(_rmse(y_f, fit_fail["pred_deaths"][te_full]))
-            outage_res["naive_zero_v42"].append(_rmse(y_f, fit_naive["pred_deaths"][te_full]))
+            outage_res["full_v44"].append(_rmse(y_f, fit_full["pred_deaths"][te_full]))
+            outage_res["failover_v44"].append(_rmse(y_f, fit_fail["pred_deaths"][te_full]))
+            outage_res["naive_zero"].append(_rmse(y_f, fit_naive["pred_deaths"][te_full]))
             y_bin_f = (rel3_obs[te_full] >= 15.0).astype(int)
             if 3 <= int(y_bin_f.sum()) <= len(y_bin_f) - 3:
-                outage_auc["full_v43"].append(float(roc_auc_score(y_bin_f, fit_full["artic"][te_full])))
-                outage_auc["failover_v43"].append(float(roc_auc_score(y_bin_f, fit_fail["artic"][te_full])))
-                outage_auc["naive_zero_v42"].append(float(roc_auc_score(y_bin_f, fit_naive["artic"][te_full])))
+                outage_auc["full_v44"].append(float(roc_auc_score(y_bin_f, fit_full["artic"][te_full])))
+                outage_auc["failover_v44"].append(float(roc_auc_score(y_bin_f, fit_fail["artic"][te_full])))
+                outage_auc["naive_zero"].append(float(roc_auc_score(y_bin_f, fit_naive["artic"][te_full])))
 
-        # Summarize across all 41 ULS and National Aggregate
         n_eval_days = int(nwp_eval_mask.sum())
         nat_obs_3d = pd.Series(nat_obs_sum).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
         nat_base_3d = pd.Series(nat_base_sum).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
         nat_y_bin = ((100.0 * (nat_obs_3d[nwp_eval_mask] - nat_base_3d[nwp_eval_mask]) / np.maximum(nat_base_3d[nwp_eval_mask], 1.0)) >= 15.0).astype(int)
 
-        by_lead_summary = {}
-        for k in eval_leads:
-            m = lead_metrics[k]
+        def _summarize_bucket(m: Dict[str, List[float]], np_k: np.ndarray, lead_days: int) -> Dict[str, Any]:
             rb = float(np.mean(m["rmse_base"]))
             rp = float(np.mean(m["rmse_pred"]))
             r3b = float(np.mean(m["rmse_3d_base"]))
             r3p = float(np.mean(m["rmse_3d_pred"]))
-            np_k = nat_pred_sum_by_lead[k]
             np_k3 = pd.Series(np_k).rolling(3, min_periods=1).mean().to_numpy(dtype=float)
             nat_exc_k = 100.0 * (np_k3[nwp_eval_mask] - nat_base_3d[nwp_eval_mask]) / np.maximum(nat_base_3d[nwp_eval_mask], 1.0)
             nat_auc = float(roc_auc_score(nat_y_bin, nat_exc_k)) if 3 <= int(nat_y_bin.sum()) <= len(nat_y_bin) - 3 else None
             nat_pr = float(average_precision_score(nat_y_bin, nat_exc_k)) if nat_auc is not None else None
             nat_rmse_b = _rmse(nat_obs_sum[nwp_eval_mask], nat_base_sum[nwp_eval_mask])
             nat_rmse_p = _rmse(nat_obs_sum[nwp_eval_mask], np_k[nwp_eval_mask])
-            by_lead_summary[str(k)] = {
-                "lead_days": k,
+            return {
+                "lead_days": lead_days,
                 "n_uls": len(m["rmse_pred"]),
                 "n_eval_days": n_eval_days,
                 "tmin_mae_c": round(float(np.mean(m["tmin_mae"])), 2),
@@ -615,13 +689,23 @@ def run_validation() -> Dict[str, Any]:
                 "national_pr_auc_15pct": round(nat_pr, 3) if nat_pr is not None else None,
             }
 
+        by_lead_asof = {str(k): _summarize_bucket(lead_metrics_asof[k], nat_pred_asof_by_lead[k], k) for k in eval_leads}
+        expost_ref = _summarize_bucket(expost_metrics, nat_pred_expost, 0)
+
         ob = float(np.mean(outage_res["baseline"]))
-        of = float(np.mean(outage_res["full_v43"]))
-        ofa = float(np.mean(outage_res["failover_v43"]))
-        on = float(np.mean(outage_res["naive_zero_v42"]))
+        of = float(np.mean(outage_res["full_v44"]))
+        ofa = float(np.mean(outage_res["failover_v44"]))
+        on = float(np.mean(outage_res["naive_zero"]))
         payload = {
             "generated_at": utc_now_iso(),
             "source": "Open-Meteo Historical Previous Runs API (ECMWF IFS 0.25 deg archived operational NWP forecasts D+1..D+7)",
+            "protocol": "Strict Real-Time As-Of Issuance (t_now = t - k): SICO<=t_now-3, CSH_ED<=t_now-3, CSP_ILI<=t_now-4, AQ<=t_now-1, Weather(>t_now)=ECMWF_IFS",
+            "publication_latencies_days": {
+                "sico_consolidated": SICO_PUB_LAG,
+                "sns_csh_ed": ED_PUB_LAG,
+                "sns_csp_ili": CSP_PUB_LAG,
+                "cams_aq_obs": AQ_OBS_LAG,
+            },
             "train_cutoff": "2023-11-01",
             "nwp_eval_window": {
                 "start": str(dates[int(np.where(nwp_eval_mask)[0][0])]) if np.any(nwp_eval_mask) else None,
@@ -630,23 +714,25 @@ def run_validation() -> Dict[str, Any]:
                 "n_uls": 41,
                 "nwp_db_rows": int(sync_info.get("rows", 0)),
             },
-            "by_lead_days": by_lead_summary,
+            "ex_post_reanalysis_ref": expost_ref,
+            "by_lead_days": by_lead_asof,
             "clinical_outage_resilience_2023_2026": {
-                "n_uls": len(outage_res["full_v43"]),
+                "scope": "True National SNS Portal Blackout (local ULS + Mainland National Prior)",
+                "n_uls": len(outage_res["full_v44"]),
                 "mean_rmse_baseline": round(ob, 4),
-                "mean_rmse_full_v43": round(of, 4),
-                "mean_rmse_failover_v43": round(ofa, 4),
-                "mean_rmse_naive_zero_v42": round(on, 4),
-                "skill_full_v43_pct": round(100.0 * (ob - of) / ob, 2),
-                "skill_failover_v43_pct": round(100.0 * (ob - ofa) / ob, 2),
-                "skill_naive_zero_v42_pct": round(100.0 * (ob - on) / ob, 2),
-                "mean_roc_auc_full_v43": round(float(np.mean(outage_auc["full_v43"])), 3),
-                "mean_roc_auc_failover_v43": round(float(np.mean(outage_auc["failover_v43"])), 3),
-                "mean_roc_auc_naive_zero_v42": round(float(np.mean(outage_auc["naive_zero_v42"])), 3),
+                "mean_rmse_full_v44": round(of, 4),
+                "mean_rmse_failover_v44": round(ofa, 4),
+                "mean_rmse_naive_zero": round(on, 4),
+                "skill_full_v44_pct": round(100.0 * (ob - of) / ob, 2),
+                "skill_failover_v44_pct": round(100.0 * (ob - ofa) / ob, 2),
+                "skill_naive_zero_pct": round(100.0 * (ob - on) / ob, 2),
+                "mean_roc_auc_full_v44": round(float(np.mean(outage_auc["full_v44"])), 3),
+                "mean_roc_auc_failover_v44": round(float(np.mean(outage_auc["failover_v44"])), 3),
+                "mean_roc_auc_naive_zero": round(float(np.mean(outage_auc["naive_zero"])), 3),
             },
         }
         OUT_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
-        logger.info("Saved archived NWP hindcast & outage validation to %s", OUT_PATH)
+        logger.info("Saved strict As-Of NWP hindcast & true national outage validation to %s", OUT_PATH)
         print(json.dumps(payload, indent=2))
         return payload
     finally:

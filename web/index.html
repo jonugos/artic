@@ -29,20 +29,20 @@
       background: var(--bg-dark); color: var(--text); font-size: 13px;
     }
     .topbar {
-      height: 54px; background: #0d1627; border-bottom: 1px solid var(--border);
-      display: flex; align-items: center; gap: 10px; padding: 0 14px;
-      position: relative; z-index: 30;
+      height: 52px; background: #0d1627; border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; gap: 6px; padding: 0 10px;
+      position: relative; z-index: 30; overflow: hidden;
     }
-    .brand { display: flex; align-items: center; gap: 8px; white-space: nowrap; }
-    .brand-dot { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
-    .brand h1 { font-size: 15px; font-weight: 700; letter-spacing: 0.2px; }
-    .brand span { font-size: 11px; color: var(--muted); font-weight: 500; }
+    .brand { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
+    .brand-dot { width: 9px; height: 9px; border-radius: 50%; background: var(--accent); box-shadow: 0 0 10px var(--accent); }
+    .brand h1 { font-size: 14.5px; font-weight: 700; letter-spacing: 0.2px; }
+    .brand span { font-size: 10.5px; color: var(--muted); font-weight: 500; }
 
-    .pill-group { display: flex; background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; }
+    .pill-group { display: flex; background: var(--card-bg); border: 1px solid var(--border); border-radius: 8px; padding: 2px; gap: 2px; flex-shrink: 0; }
     .pill-btn {
-      background: transparent; border: none; color: var(--muted); padding: 5px 9px;
-      border-radius: 6px; cursor: pointer; font-size: 12px; font-weight: 600; white-space: nowrap;
-      transition: background 0.15s, color 0.15s;
+      background: transparent; border: none; color: var(--muted); padding: 4px 7px;
+      border-radius: 6px; cursor: pointer; font-size: 11.5px; font-weight: 600; white-space: nowrap;
+      transition: background 0.15s, color 0.15s; flex-shrink: 0;
     }
     .pill-btn:hover { color: var(--text); }
     .pill-btn.active { background: #23385b; color: #fff; }
@@ -50,9 +50,9 @@
 
     .quick-select {
       background: var(--card-bg); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 0 8px; height: 32px; line-height: 30px; font-size: 12px;
-      min-width: 155px; max-width: 215px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-      cursor: pointer; outline: none;
+      border-radius: 8px; padding: 0 7px; height: 30px; line-height: 28px; font-size: 11.5px;
+      min-width: 135px; max-width: 195px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+      cursor: pointer; outline: none; flex-shrink: 1;
     }
     .status-pill {
       display: flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
@@ -145,6 +145,7 @@
     .artic-badge {
       padding: 3px 8px; border-radius: 6px; font-weight: 700; font-size: 11.5px; white-space: nowrap; text-align: right;
     }
+    .lvl-basal { background: rgba(2, 132, 199, 0.18); color: #7dd3fc; border: 1px solid rgba(56, 189, 248, 0.42); }
     .lvl-0 { background: rgba(34, 197, 94, 0.16); color: #86efac; border: 1px solid rgba(34, 197, 94, 0.35); }
     .lvl-1 { background: rgba(234, 179, 8, 0.18); color: #fde047; border: 1px solid rgba(234, 179, 8, 0.45); }
     .lvl-2 { background: rgba(245, 158, 11, 0.20); color: #fcd34d; border: 1px solid rgba(245, 158, 11, 0.50); }
@@ -188,12 +189,14 @@
       width: 100%; height: 240px; background: #09111f; color: var(--text);
       border: 1px solid var(--border); border-radius: 8px; padding: 10px; font-family: monospace; font-size: 12px; line-height: 1.45;
     }
-    @media (max-width: 1320px) {
+    @media (max-width: 1440px) {
       .brand span { display: none; }
-      .quick-select { min-width: 140px; max-width: 170px; }
+      .quick-select { min-width: 125px; max-width: 165px; }
+    }
+    @media (max-width: 1340px) {
+      .status-pill { display: none; }
     }
     @media (max-width: 1120px) {
-      .status-pill { display: none; }
       .side-panel { width: 360px; min-width: 310px; }
     }
   </style>
@@ -214,7 +217,7 @@
       <button class="pill-btn" data-level="municipality">308 Concelhos</button>
     </div>
 
-    <button class="pill-btn" id="btnToggleIpma" title="Mostrar/ocultar estacoes fisicas IPMA">+ Estacoes IPMA</button>
+    <button class="pill-btn" id="btnToggleIpma" title="Mostrar/ocultar estacoes fisicas IPMA">+ IPMA</button>
 
     <select id="quickUlsSelect" class="quick-select" aria-label="Consulta rapida de qualquer ULS (A-Z)">
       <option value="">Ir para ULS (41)...</option>
@@ -228,6 +231,7 @@
 
     <div class="status-pill" id="nationalTrafficPill">A carregar dados...</div>
     <div class="spacer"></div>
+    <button class="pill-btn" id="btnArchModal" style="border:1px solid var(--border); color:#7dd3fc;" title="Arquitetura v4.4 e frescura dos dados em tempo real">Arquitetura</button>
     <button class="sync-btn" id="btnSync" title="Sincronizar dados e auto-calibrar modelos">Sincronizar</button>
   </header>
 
@@ -243,7 +247,8 @@
         <div class="tl-date" id="tlDateLabel">----</div>
         <span id="tlTypeBadge" class="badge-obs">Observado</span>
         <div class="legend-inline">
-          <span><span class="leg-box" style="background:#22c55e;"></span>Baixo (&lt;35)</span>
+          <span><span class="leg-box" style="background:#0284c7;"></span>Basal (&lt;20)</span>
+          <span><span class="leg-box" style="background:#22c55e;"></span>Baixo (20-34)</span>
           <span><span class="leg-box" style="background:#eab308;"></span>Mod. (35-59)</span>
           <span><span class="leg-box" style="background:#f59e0b;"></span>Elev. (60-79)</span>
           <span><span class="leg-box" style="background:#ef4444;"></span>Crit. (&gt;=80)</span>
@@ -270,6 +275,48 @@
       <textarea id="comunicadoText" class="modal-textarea"></textarea>
       <div style="display:flex; justify-content:flex-end; gap:8px;">
         <button class="nav-btn primary" id="btnCopyComunicado">Copiar Texto</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="modal-backdrop" id="archModal">
+    <div class="modal-card" style="max-width:740px; max-height:86vh; overflow-y:auto;">
+      <div style="display:flex; justify-content:space-between; align-items:center;">
+        <strong style="font-size:15px; color:#7dd3fc;">ARTIC v4.4 - Arquitetura Operacional &amp; Dados Presentes Agora (As-Of Now)</strong>
+        <button class="nav-btn" id="btnCloseArchModal">Fechar</button>
+      </div>
+      <div class="section-card">
+        <div class="section-title">Estado dos Dados Disponiveis no Momento da Previsao (Sem Lookahead)</div>
+        <div id="archCutoffsBody" style="font-size:12px; line-height:1.55;">A carregar estado dos feeds...</div>
+      </div>
+      <div class="section-card">
+        <div class="section-title">Arquitetura Hierarquica em 6 Camadas (41 ULS / 20 Distritos / 308 Concelhos)</div>
+        <div style="display:grid; grid-template-columns:repeat(2, 1fr); gap:8px; font-size:11.5px; line-height:1.45;">
+          <div style="background:#0d1627; border:1px solid var(--border); border-radius:8px; padding:8px;">
+            <strong style="color:#38bdf8;">1. Exposicao Ponderada 65+</strong><br/>
+            Downscaling de 22 ancoras sinoticas + 197 estacoes IPMA (-6.2 C/km) e 9 ancoras CAMS para 308 concelhos, integrado por populacao &gt;=65 anos em cada ULS.
+          </div>
+          <div style="background:#0d1627; border:1px solid var(--border); border-radius:8px; padding:8px;">
+            <strong style="color:#38bdf8;">2. Causalidade Tempo-Real (t_now)</strong><br/>
+            Mascara automatica de SICO provisorio (t-2..t), projecao AR(1) convergente a mediana 365d nas Urgencias CSH (t-3d) e CSP (t-4d), mais NWP +14d e CAMS +5d.
+          </div>
+          <div style="background:#0d1627; border:1px solid var(--border); border-radius:8px; padding:8px;">
+            <strong style="color:#38bdf8;">3. Baseline Serfling + Feriados EB</strong><br/>
+            Harmonica sazonal ponderada por recencia (meia-vida 4.5a) com baseline estrutural de Natal/Ano Novo separado para nao inflacionar alertas evitaveis.
+          </div>
+          <div style="background:#0d1627; border:1px solid var(--border); border-radius:8px; padding:8px;">
+            <strong style="color:#38bdf8;">4. Motor Bilateral em 2 Estagios</strong><br/>
+            Estagio 1 Frio Puro MMT (lags 2-17d, failover automatico sem feeds clinicos) + Estagio 2 Multi-Hazard (frio, fenomenos, PM2.5/NO2, CSH 24/7, alivio e harvesting 18-35d).
+          </div>
+          <div style="background:#0d1627; border:1px solid var(--border); border-radius:8px; padding:8px;">
+            <strong style="color:#38bdf8;">5. Empirical-Bayes &amp; Estado AR</strong><br/>
+            Shrinkage de James-Stein para o prior nacional do Continente em ULS pequenas (39/39 positivas; ilhas isoladas) + residuo SICO consolidado (&lt;=t-3d) com decaimento 0.82^h.
+          </div>
+          <div style="background:#0d1627; border:1px solid var(--border); border-radius:8px; padding:8px;">
+            <strong style="color:#38bdf8;">6. Calibracao C1 &amp; IC 95% Quasi-Poisson</strong><br/>
+            Indice ARTIC continuo (0 - 100) sem achatamento de fundo, 4 estratos (Global, 65+, C&amp;R, Frio), P(Excesso &gt;=15%) calibrada e bandas heteroescedasticas a 95%.
+          </div>
+        </div>
       </div>
     </div>
   </div>
@@ -319,24 +366,24 @@
       if (val >= 80.0) return "#ef4444";
       if (val >= 60.0) return "#f59e0b";
       if (val >= 35.0) return "#eab308";
-      if (val >= 20.0) return "#10b981";
-      if (val >= 10.0) return "#0284c7";
-      if (val >= 4.0) return "#1d4ed8";
-      return "#1e293b";
+      if (val >= 20.0) return "#22c55e";
+      return "#0284c7";
     }
 
     function levelClass(val) {
       if (val >= 80.0) return "lvl-3";
       if (val >= 60.0) return "lvl-2";
       if (val >= 35.0) return "lvl-1";
-      return "lvl-0";
+      if (val >= 20.0) return "lvl-0";
+      return "lvl-basal";
     }
 
     function levelShort(val) {
       if (val >= 80.0) return "Critico";
       if (val >= 60.0) return "Elevado";
       if (val >= 35.0) return "Moderado";
-      return "Baixo";
+      if (val >= 20.0) return "Baixo";
+      return "Basal";
     }
 
     function destroyCharts() {
@@ -546,14 +593,9 @@
       }
     }
 
-    function renderNationalOverviewPanel() {
-      destroyCharts();
+    function getFilteredUlsArray() {
       const ov = STATE.overview;
-      if (!ov) return;
-      const k = ov.national_kpis;
-      const champ = ov.champion_summary || {};
-      const skillGain = champ.skill_gain_vs_baseline_pct != null ? `+${champ.skill_gain_vs_baseline_pct}%` : "N/A";
-
+      if (!ov) return [];
       let ulsArr = Object.values(ov.uls);
       if (STATE.filterMacro !== "Todas") {
         ulsArr = ulsArr.filter((u) => u.macro_region === STATE.filterMacro);
@@ -575,14 +617,15 @@
       } else {
         ulsArr.sort((a, b) => ptCompare(a.name, b.name));
       }
+      return ulsArr;
+    }
 
-      const macroBtns = ["Todas", ...MACRO_GROUPS]
-        .map((m) => {
-          const shortLbl = m === "Lisboa e Vale do Tejo" ? "LVT" : (m === "Açores e Madeira" ? "Açores/Mad." : m);
-          return `<button class="chip ${STATE.filterMacro === m ? "active" : ""}" data-macro="${m}">${shortLbl}</button>`;
-        })
-        .join("");
-
+    function updateUlsListOnly() {
+      const ulsArr = getFilteredUlsArray();
+      const countEl = document.getElementById("ulsCountSpan");
+      if (countEl) countEl.textContent = String(ulsArr.length);
+      const listEl = document.getElementById("ulsListContainer");
+      if (!listEl) return;
       const rowsHtml = ulsArr
         .map((u) => {
           const s = u.summary;
@@ -598,6 +641,29 @@
             </div>`;
         })
         .join("");
+      listEl.innerHTML = rowsHtml || '<div style="color:var(--muted); padding:10px;">Nenhuma ULS corresponde ao filtro.</div>';
+      listEl.querySelectorAll("[data-open-uls]").forEach((row) => {
+        row.addEventListener("click", () => openRegionDossier("uls", row.dataset.openUls));
+      });
+    }
+
+    function renderNationalOverviewPanel() {
+      destroyCharts();
+      const ov = STATE.overview;
+      if (!ov) return;
+      const k = ov.national_kpis;
+      const champ = ov.champion_summary || {};
+      const skillGain = champ.skill_gain_vs_baseline_pct != null ? `+${champ.skill_gain_vs_baseline_pct}%` : "N/A";
+      const posUls = (champ.n_regions || 41) - (champ.n_negative_skill_uls || 0);
+      const expVar = champ.explainable_variance_captured_pct != null ? `${champ.explainable_variance_captured_pct}% var. explic.` : "OOS 2023 - 2026";
+      const ulsArr = getFilteredUlsArray();
+
+      const macroBtns = ["Todas", ...MACRO_GROUPS]
+        .map((m) => {
+          const shortLbl = m === "Lisboa e Vale do Tejo" ? "LVT" : (m === "Açores e Madeira" ? "Açores/Mad." : m);
+          return `<button class="chip ${STATE.filterMacro === m ? "active" : ""}" data-macro="${m}">${shortLbl}</button>`;
+        })
+        .join("");
 
       const warnHtml = (ov.ipma_warnings || []).slice(0, 6).map((w) =>
         `<div style="font-size:11.5px; padding:4px 0; border-bottom:1px solid rgba(37,53,82,0.5);">
@@ -606,6 +672,7 @@
       ).join("") || `<div style="color:var(--muted); font-size:11.5px;">Sem avisos meteorologicos ativos de nivel Amarelo/Laranja/Vermelho.</div>`;
 
       const container = document.getElementById("panelContent");
+      container.scrollTop = 0;
       container.innerHTML = `
         <div class="kpi-grid">
           <div class="kpi-card">
@@ -624,15 +691,15 @@
             <div class="kpi-sub">${k.active_ipma_warnings} avisos distritais ativos</div>
           </div>
           <div class="kpi-card">
-            <div class="kpi-label">Auto-Melhoria (RMSE)</div>
+            <div class="kpi-label">Validacao OOS (41 ULS)</div>
             <div class="kpi-val" style="color:#86efac;">${skillGain}</div>
-            <div class="kpi-sub">${champ.n_promoted_hybrid || 0} ULS em Hibrido DLNM+LGBM</div>
+            <div class="kpi-sub">${posUls}/${champ.n_regions || 41} positivas | ${expVar}</div>
           </div>
         </div>
 
         <div class="section-card">
           <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
-            <div class="section-title" style="margin:0;">Consulta Rapida - 41 ULS/SRS (${ulsArr.length})</div>
+            <div class="section-title" style="margin:0;">Consulta Rapida - 41 ULS/SRS (<span id="ulsCountSpan">${ulsArr.length}</span>)</div>
             <button class="chip ${STATE.sortMode === "alpha" ? "active" : ""}" id="btnToggleSort">${STATE.sortMode === "alpha" ? "Ordem: A-Z" : "Ordem: Risco"}</button>
           </div>
           <input type="text" id="ulsSearchInput" class="search-input" placeholder="Pesquisar ULS ou distrito..." value="${STATE.filterQuery}" />
@@ -640,9 +707,7 @@
             ${macroBtns}
             <button class="chip ${STATE.filterAlertOnly ? "active" : ""}" id="btnFilterAlert">ARTIC &gt;= 35</button>
           </div>
-          <div class="uls-list" style="margin-top:10px;">
-            ${rowsHtml || '<div style="color:var(--muted); padding:10px;">Nenhuma ULS corresponde ao filtro.</div>'}
-          </div>
+          <div class="uls-list" id="ulsListContainer" style="margin-top:10px;"></div>
         </div>
 
         <div class="section-card">
@@ -651,9 +716,11 @@
         </div>
       `;
 
+      updateUlsListOnly();
+
       document.getElementById("ulsSearchInput").addEventListener("input", (e) => {
         STATE.filterQuery = e.target.value;
-        renderNationalOverviewPanel();
+        updateUlsListOnly();
       });
       document.getElementById("btnToggleSort").addEventListener("click", () => {
         STATE.sortMode = STATE.sortMode === "alpha" ? "risk" : "alpha";
@@ -668,9 +735,6 @@
           STATE.filterMacro = btn.dataset.macro;
           renderNationalOverviewPanel();
         });
-      });
-      container.querySelectorAll("[data-open-uls]").forEach((row) => {
-        row.addEventListener("click", () => openRegionDossier("uls", row.dataset.openUls));
       });
     }
 
@@ -722,6 +786,7 @@
       const ev = d.evaluation || {};
 
       const container = document.getElementById("panelContent");
+      container.scrollTop = 0;
       container.innerHTML = `
         <div class="dossier-nav">
           <button class="nav-btn" id="btnBackAll">&lt;- Todas as 41 ULS</button>
@@ -843,10 +908,37 @@
         </div>
       `;
 
+      const todayLinePlugin = {
+        id: "todayLine",
+        afterDraw(chart) {
+          const tIdx = d.today_win_idx;
+          if (tIdx == null || tIdx < 0 || tIdx >= labels.length) return;
+          const xScale = chart.scales.x;
+          const yScale = chart.scales.y;
+          if (!xScale || !yScale) return;
+          const xPos = xScale.getPixelForValue(tIdx);
+          const ctx = chart.ctx;
+          ctx.save();
+          ctx.fillStyle = "rgba(139, 92, 246, 0.08)";
+          ctx.fillRect(xPos, yScale.top, xScale.right - xPos, yScale.bottom - yScale.top);
+          ctx.beginPath();
+          ctx.setLineDash([4, 3]);
+          ctx.strokeStyle = "#c084fc";
+          ctx.lineWidth = 1.3;
+          ctx.moveTo(xPos, yScale.top);
+          ctx.lineTo(xPos, yScale.bottom);
+          ctx.stroke();
+          ctx.fillStyle = "#d8b4fe";
+          ctx.font = "600 9.5px sans-serif";
+          ctx.fillText("Hoje -> Prev.", Math.min(xPos + 4, xScale.right - 64), yScale.top + 10);
+          ctx.restore();
+        },
+      };
+
       const commonOpts = {
         responsive: true,
         maintainAspectRatio: false,
-        plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 10, font: { size: 10.5 } } } },
+        plugins: { legend: { labels: { color: "#cbd5e1", boxWidth: 10, font: { size: 10.2 } } } },
         scales: {
           x: { ticks: { color: "#93a7c6", maxTicksLimit: 8, font: { size: 10 } }, grid: { color: "rgba(37,53,82,0.35)" } },
           y: { ticks: { color: "#93a7c6", font: { size: 10 } }, grid: { color: "rgba(37,53,82,0.35)" } },
@@ -855,6 +947,7 @@
 
       STATE.charts.artic = new Chart(document.getElementById("chartArtic"), {
         type: "line",
+        plugins: [todayLinePlugin],
         data: {
           labels,
           datasets: [
@@ -870,6 +963,7 @@
 
       STATE.charts.temp = new Chart(document.getElementById("chartTemp"), {
         type: "line",
+        plugins: [todayLinePlugin],
         data: {
           labels,
           datasets: [
@@ -884,6 +978,7 @@
 
       STATE.charts.deaths = new Chart(document.getElementById("chartDeaths"), {
         type: "line",
+        plugins: [todayLinePlugin],
         data: {
           labels,
           datasets: [
@@ -910,13 +1005,16 @@
 
       STATE.charts.attrib = new Chart(document.getElementById("chartAttrib"), {
         type: "bar",
+        plugins: [todayLinePlugin],
         data: {
           labels,
           datasets: [
             { label: "Frio (DLNM)", data: ws.excess_cold, backgroundColor: "#38bdf8", stack: "s1" },
-            { label: "Vento/Fenomenos", data: ws.excess_phen, backgroundColor: "#a855f7", stack: "s1" },
-            { label: "Poluicao PM2.5/NO2", data: ws.excess_aq || [], backgroundColor: "#10b981", stack: "s1" },
-            { label: "Gripe/ED/ERVISS", data: ws.excess_flu, backgroundColor: "#f59e0b", stack: "s1" },
+            { label: "Fenomenos", data: ws.excess_phen, backgroundColor: "#a855f7", stack: "s1" },
+            { label: "PM2.5/NO2", data: ws.excess_aq || [], backgroundColor: "#10b981", stack: "s1" },
+            { label: "Gripe/CSH 24/7", data: ws.excess_flu, backgroundColor: "#f59e0b", stack: "s1" },
+            { label: "Alivio/Harvesting", data: ws.mild_relief || [], backgroundColor: "#14b8a6", stack: "s1" },
+            { label: "SICO AR (t-3d)", data: ws.ar_offset || [], backgroundColor: "#94a3b8", stack: "s1" },
           ],
         },
         options: { ...commonOpts, scales: { ...commonOpts.scales, x: { ...commonOpts.scales.x, stacked: true }, y: { ...commonOpts.scales.y, stacked: true } } },
@@ -1005,9 +1103,9 @@
             RMSE Champion: <strong style="color:#86efac;">${ev.rmse_champion ?? "N/A"}</strong>
             (<strong style="color:#86efac;">${ev.skill_gain_pct != null ? (ev.skill_gain_pct >= 0 ? "+" : "") + ev.skill_gain_pct + "%" : "N/A"}</strong>)<br/>
             Lambda CV: <strong>${d.tuned_lambda ?? ev.chosen_lambda ?? "-"}</strong> |
-            AR Estado: <strong>${d.tuned_ar_alpha ?? ev.chosen_ar_alpha ?? 0}</strong> |
-            Peso LGBM: <strong>${d.tuned_lgbm_weight ?? ev.promoted_hybrid_weight ?? 0}</strong><br/>
-            SICO Consolidado ate: <strong>${d.provisional_cutoff_date || "-"}</strong> | Limiares: P25=${d.p25_cold} C, P08=${d.p08_cold} C
+            EB Prior: <strong>${d.tuned_prior_weight ?? ev.chosen_prior_weight ?? 0}</strong> |
+            AR Estado (t-3d): <strong>${d.tuned_ar_alpha ?? ev.chosen_ar_alpha ?? 0}</strong><br/>
+            SICO Consolidado ate: <strong>${d.provisional_cutoff_date || "-"}</strong> | Limiares: P25=${d.p25_cold}&nbsp;C, P08=${d.p08_cold}&nbsp;C
           </div>
         </div>
 
@@ -1023,7 +1121,7 @@
       async function loadSeasonChart(seasonStr) {
         let h = null;
         if (STATE.staticMode && STATE.staticHistories) {
-          h = STATE.staticHistories[`${d.level}::${d.region_id}`];
+          h = STATE.staticHistories[`${d.level}::${d.region_id}::${seasonStr}`] || STATE.staticHistories[`${d.level}::${d.region_id}`];
         } else {
           const resp = await fetch(`/api/history/${encodeURIComponent(d.level)}/${encodeURIComponent(d.region_id)}?season=${encodeURIComponent(seasonStr)}`);
           if (!resp.ok) return;
@@ -1179,6 +1277,26 @@
 
     document.getElementById("btnCloseModal").addEventListener("click", () => {
       document.getElementById("comunicadoModal").classList.remove("open");
+    });
+    document.getElementById("btnArchModal").addEventListener("click", () => {
+      const ov = STATE.overview || {};
+      const dc = ov.data_cutoffs || {};
+      document.getElementById("archCutoffsBody").innerHTML = `
+        <table class="mini-table">
+          <thead><tr><th>Fonte de Dados Aberta</th><th>Ultimo Registo / Horizonte</th><th>Tratamento Operacional em Tempo-Real</th></tr></thead>
+          <tbody>
+            <tr><td><strong>Open-Meteo / ECMWF NWP</strong></td><td>Ate <strong>${dc.weather_forecast_end_date || "-"}</strong> (+14d)</td><td>Observado &lt;= Hoje; previsao operacional NWP para D+1..D+14</td></tr>
+            <tr><td><strong>IPMA Estacoes Fisicas</strong></td><td><strong>${(ov.national_kpis || {}).live_ipma_stations || 0} estacoes live</strong></td><td>Ajuste de vies termico local amortecido (0.35x)</td></tr>
+            <tr><td><strong>CAMS Qualidade do Ar</strong></td><td>Ate <strong>${dc.aq_forecast_end_date || "-"}</strong> (+5d)</td><td>Previsao CAMS D+0..D+5 + decaimento AR(1) a mediana</td></tr>
+            <tr><td><strong>SNS Urgencias 24/7 (CSH)</strong></td><td>Ate <strong>${dc.sns_ed_csh_date || "-"}</strong> (~t-3d)</td><td>Anomalia vs mediana 365d + AR(1) convergente a mediana</td></tr>
+            <tr><td><strong>SNS Gripe CSP (ILI)</strong></td><td>Ate <strong>${dc.sns_csp_ili_date || "-"}</strong> (~t-4d)</td><td>Sem diluicao de zeros; projecao causal AR(1) ate D+14</td></tr>
+            <tr><td><strong>DGS eVM / SICO Mortalidade</strong></td><td>Consolidado ate <strong>${dc.sico_consolidated_date || ov.provisional_cutoff_date || "-"}</strong> (~t-3d)</td><td>Dias provisorios mascarados; estado AR causal 0.82^h</td></tr>
+          </tbody>
+        </table>`;
+      document.getElementById("archModal").classList.add("open");
+    });
+    document.getElementById("btnCloseArchModal").addEventListener("click", () => {
+      document.getElementById("archModal").classList.remove("open");
     });
     document.getElementById("btnCopyComunicado").addEventListener("click", async () => {
       const txt = document.getElementById("comunicadoText").value;

@@ -325,6 +325,7 @@ def get_national_overview():
                 "generated_at": state["generated_at"],
                 "today_date": state["today_date"],
                 "provisional_cutoff_date": state.get("provisional_cutoff_date", ""),
+                "data_cutoffs": state.get("data_cutoffs", {}),
                 "today_win_idx": today_win_idx,
                 "win_dates": state["win_dates"],
                 "seasons": state["seasons"],

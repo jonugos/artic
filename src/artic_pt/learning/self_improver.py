@@ -1,4 +1,4 @@
-"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.2.
+"""Autonomous 5-Cycle Multi-Family Champion-Challenger Self-Improvement & Ledger Verifier for ARTIC v4.4.
 
 Strictly zero-leakage nested chronological CV:
 - Rolling 4-Winter Expanding Inner CV (414 OOF winter days strictly < 2023-11-01)
@@ -633,9 +633,9 @@ def run_champion_challenger_cycle(
             chosen_lgb_w = 0.0
             if best_pw > 0.0:
                 n_eb_pooled += 1
-                champ_family = "EB-DLNM-v4.2"
+                champ_family = "EB-DLNM-v4.4"
             else:
-                champ_family = "DLNM-v4.2-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
+                champ_family = "DLNM-v4.4-MultiStrata" if use_multihazard_v3 else "DLNM-AdaptiveRidge"
 
             # Step C: Multi-Winter 3-of-4 Stability-Gated LightGBM Residual Learner (ZERO outer_test peeking!)
             if enable_hybrid_lgbm and len(fold_pre_list) >= 1 and best_oof_preds_by_fold:
@@ -712,7 +712,7 @@ def run_champion_challenger_cycle(
                         pred_ote_series = np.maximum(0.1, fit_otr["pred_deaths"] + best_val_w * m_lgb_out.predict(X_res))
                         r_champ = _rmse(y_ote, pred_ote_series[ote_mask])
                         chosen_lgb_w = best_val_w
-                        champ_family = "Hybrid-v4.2 (EB-DLNM+LGBM)"
+                        champ_family = "Hybrid-v4.4 (EB-DLNM+LGBM)"
                         n_promoted_hybrid += 1
 
                         nat_hol_prod = fit_national_holiday_eb_rel(
