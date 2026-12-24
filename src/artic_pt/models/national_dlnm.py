@@ -1,4 +1,4 @@
-"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.2 (0 - 100) Engine.
+"""National Serfling + Multi-Strata Bilateral Orthogonal DLNM & Calibrated ARTIC v4.3 (0 - 100) Engine.
 
 Models all 41 Portuguese Health Regions (39 Mainland ULS + SRS Acores + SESARAM Madeira),
 all 20 Districts/Autonomous Regions, and downscales risk onto all 308 CAOP 2025 Municipalities.
@@ -8,6 +8,7 @@ Features:
 - Stage 2 Bilateral Multi-Hazard DLNM (11-var biometeo + Sub-MMT P68 cool lags, CAMS PM2.5/NO2 P80,
   trailing-365d centered 24/7 Hospital ED CSH surge + CSP, orthogonal mild-winter protective relief &
   post-peak frailty harvesting depletion at lags 18 - 35d)
+- Automatic Clinical-Feed Availability & Meteo-DLNM Failover Gate (pre-2016 backtests & live API outages)
 - Separate Empirical-Bayes Structural Holiday Baseline (Dec 23 - Jan 10) for counts without distorting ARTIC
 - De-censored C1-smooth affine off-peak + crisis-tail calibrated ARTIC (0 - 100) & P(Excess >= 15%)
 - 4 Operational Strata: ARTIC Global (TC), ARTIC 65+ (Elderly), ARTIC C&R (Natural/Cardiorespiratory), ARTIC-Frio
@@ -686,11 +687,26 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
                 "ed_anom": np.zeros(n, dtype=float),
                 "ed_wait_min": np.zeros(n, dtype=float),
                 "erviss_comp": erviss_arr.copy(),
+                "clinical_avail": np.zeros(n, dtype=bool),
             }
         return out
 
     for reg in regions:
         sub = df[df["region"] == reg].set_index("date")
+        raw_ili = (
+            pd.to_numeric(sub["ili_equiv_index"].reindex(idx), errors="coerce")
+            if "ili_equiv_index" in sub
+            else pd.Series(np.nan, index=idx)
+        )
+        raw_ed = (
+            pd.to_numeric(sub["ed_resp_pct"].reindex(idx), errors="coerce")
+            if "ed_resp_pct" in sub
+            else pd.Series(np.nan, index=idx)
+        )
+        has_raw = (raw_ili.notna() | raw_ed.notna()).astype(float)
+        # True whenever a raw clinical observation occurred within the trailing 21 days (covers live + 14d forecast tail)
+        clinical_avail = has_raw.rolling(22, min_periods=1).max().to_numpy(dtype=float) > 0.0
+
         ili = _ar1_damp_tail(sub["ili_equiv_index"].reindex(idx), phi=0.92, clip_max=400.0) if "ili_equiv_index" in sub else np.zeros(n)
         ed_r = _ar1_damp_tail(sub["ed_resp_pct"].reindex(idx), phi=0.93, clip_max=80.0) if "ed_resp_pct" in sub else np.zeros(n)
         ed_w = _ar1_damp_tail(sub["ed_wait_min"].reindex(idx), phi=0.90, clip_max=600.0) if "ed_wait_min" in sub else np.zeros(n)
@@ -703,6 +719,7 @@ def load_regional_respiratory_series(conn, dates: List[str]) -> Dict[str, Dict[s
             "ed_anom": ed_anom,
             "ed_wait_min": ed_w,
             "erviss_comp": erviss_arr.copy(),
+            "clinical_avail": clinical_avail,
         }
     return out
 
@@ -1075,6 +1092,7 @@ def build_dlnm_design_matrix(
     resp_extra: Optional[Dict[str, np.ndarray]] = None,
     use_smooth_splines: bool = True,
     use_multihazard_v3: bool = True,
+    is_island: bool = False,
 ) -> Tuple[np.ndarray, Dict[str, List[int]]]:
     """Backward-compatible wrapper returning (X, groups)."""
     X, groups, _ = _build_dlnm_matrix_with_penalties(
@@ -1292,6 +1310,11 @@ def precompute_dlnm_fold(
     w_scale = np.maximum(np.std(W_tr, axis=0), 1e-4)
     W_std = np.nan_to_num((W_tr / w_scale) * sw_fit[:, None], nan=0.0, posinf=0.0, neginf=0.0)
 
+    if resp_extra is not None and "clinical_avail" in resp_extra and len(resp_extra["clinical_avail"]) == n:
+        clinical_avail = np.asarray(resp_extra["clinical_avail"], dtype=bool)
+    else:
+        clinical_avail = np.asarray(dt >= pd.Timestamp("2016-11-01"), dtype=bool)
+
     return {
         "n": n,
         "H": H,
@@ -1312,6 +1335,7 @@ def precompute_dlnm_fold(
         "cons_obs": cons_obs,
         "not_covid": not_covid,
         "is_winter_m": is_winter_m,
+        "clinical_avail": clinical_avail,
         "X_std": X_std,
         "y_std": y_std,
         "col_scale": col_scale,
@@ -1373,6 +1397,28 @@ def solve_precomputed_dlnm(
         mild_relief = W_all @ (bw_std / w_sc)
     else:
         mild_relief = np.zeros(n, dtype=float)
+
+    # Automatic Clinical-Feed Availability & Meteo-DLNM Failover Gate (bit-identical when clinical feeds are present)
+    clin_av = pre.get("clinical_avail", np.ones(n, dtype=bool))
+    if not np.all(clin_av):
+        meteo_cols = sorted(groups["cold"] + groups["phenomena"] + groups["air_quality"])
+        if meteo_cols:
+            pm = len(meteo_cols)
+            P_m = np.diag(np.sqrt(float(ridge_lambda) * pre["pen_mult"][meteo_cols]))
+            Xm_aug = np.vstack([pre["X_std"][:, meteo_cols], P_m])
+            ym_aug = np.concatenate([pre["y_std"], np.zeros(pm)])
+            cm_std, _ = nnls(Xm_aug, ym_aug)
+            coef_m = np.zeros(p, dtype=float)
+            coef_m[meteo_cols] = cm_std / pre["col_scale"][meteo_cols]
+            exc_cold_m = Xc[:, groups["cold"]] @ coef_m[groups["cold"]] if groups["cold"] else np.zeros(n)
+            exc_phen_m = Xc[:, groups["phenomena"]] @ coef_m[groups["phenomena"]] if groups["phenomena"] else np.zeros(n)
+            exc_aq_m = Xc[:, groups["air_quality"]] @ coef_m[groups["air_quality"]] if groups["air_quality"] else np.zeros(n)
+            miss = ~clin_av
+            excess_cold = np.where(miss, exc_cold_m, excess_cold)
+            excess_phen = np.where(miss, exc_phen_m, excess_phen)
+            excess_aq = np.where(miss, exc_aq_m, excess_aq)
+            excess_flu = np.where(miss, 0.0, excess_flu)
+            mild_relief = np.where(miss, 0.0, mild_relief)
 
     return {
         "coef": coef,

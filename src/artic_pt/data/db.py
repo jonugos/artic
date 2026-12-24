@@ -1,4 +1,4 @@
-"""SQLite WAL persistence layer for ARTIC v3.0 (multi-hazard open data + self-improvement ledger)."""
+"""SQLite WAL persistence layer for ARTIC v4.3 (multi-hazard open data, archived NWP hindcasts & self-improvement ledger)."""
 
 import json
 import sqlite3
@@ -141,6 +141,18 @@ def init_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (anchor, date)
         );
 
+        CREATE TABLE IF NOT EXISTS nwp_hindcast_daily (
+            anchor TEXT NOT NULL,
+            date TEXT NOT NULL,
+            lead_days INTEGER NOT NULL,
+            tmin_c REAL,
+            tmax_c REAL,
+            tmean_c REAL,
+            tapp_min_c REAL,
+            tapp_mean_c REAL,
+            PRIMARY KEY (anchor, date, lead_days)
+        );
+
         CREATE TABLE IF NOT EXISTS air_quality_daily (
             anchor TEXT NOT NULL,
             date TEXT NOT NULL,
@@ -206,6 +218,7 @@ def init_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_sico_uls_date ON sico_uls_daily(date);
         CREATE INDEX IF NOT EXISTS idx_sico_dist_date ON sico_district_daily(date);
         CREATE INDEX IF NOT EXISTS idx_weather_date ON synoptic_weather_daily(date);
+        CREATE INDEX IF NOT EXISTS idx_nwp_hindcast_date ON nwp_hindcast_daily(date, lead_days);
         CREATE INDEX IF NOT EXISTS idx_aq_date ON air_quality_daily(date);
         """
     )
