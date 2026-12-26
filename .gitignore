@@ -7,6 +7,7 @@ venv/
 *.db-wal
 *.db-shm
 data/cache/
+data/geo/*.geojson
 dist_pages/
 *.log
 .DS_Store

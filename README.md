@@ -1,6 +1,9 @@
-# ARTIC: Alerta de Risco Térmico e Impacto Climático
+# ARTIC: Adaptive Risk & Thermal Impact Climate Early-Warning System (Alerta de Risco Térmico e Impacto Climático)
 
-Plataforma aberta, interativa e autocalibrada para vigilancia epidemiologica e previsao de risco de mortalidade associada ao frio e fenomenos meteorologicos adversos em **todo o territorio portugues** (**41 Regioes de Saude [39 ULS do Continente + SRS Acores + SESARAM Madeira]**, **20 Distritos/RA** e **308 Concelhos CAOP 2025**).
+Plataforma aberta, interativa e autocalibrada de arquitetura **multi-escala (Global, Pan-Europeia e Local)** para vigilancia epidemiologica e previsao de risco de mortalidade associada ao frio e fenomenos meteorologicos adversos:
+- **Nivel 1 (Global):** `102` paises em ambos os hemisferios (`World Mortality Dataset` + `Meteostat WMO` + `Open-Meteo NWP +14d` + `World Bank >= 65a`).
+- **Nivel 2 (Pan-Europeu Sub-Nacional):** `211` regioes `NUTS-2` (`29` paises) e `751` distritos `NUTS-3` (`28` paises) via `Eurostat` + estacoes fisicas `WMO`.
+- **Nivel 3 (Clinico-Sindromico Diario de Alta Resolucao - Portugal):** **41 Regioes de Saude [39 ULS do Continente + SRS Acores + SESARAM Madeira]**, **20 Distritos/RA** e **308 Concelhos CAOP 2025**.
 
 ## Indice Proprio: `ARTIC` (Índice ARTIC - Alerta de Risco Térmico e Impacto Climático, 0 - 100)
 

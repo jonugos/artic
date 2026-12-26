@@ -578,6 +578,22 @@ def get_audit_report():
     )
 
 
+@app.get("/api/global/live")
+def get_global_live():
+    p = DATA_GEO_DIR.parent / "cache" / "global_live_forecast_state.json"
+    if not p.exists():
+        return JSONResponse({"world": {}, "europe_nuts2": {}})
+    return JSONResponse(_sanitize_json(json.loads(p.read_text(encoding="utf-8"))))
+
+
+@app.get("/api/global/validation")
+def get_global_validation():
+    p = DATA_GEO_DIR.parent / "cache" / "global_multiscale_validation.json"
+    if not p.exists():
+        return JSONResponse({})
+    return JSONResponse(_sanitize_json(json.loads(p.read_text(encoding="utf-8"))))
+
+
 @app.post("/api/sync")
 async def trigger_live_sync():
     if _SYNC_LOCK.locked():

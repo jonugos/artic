@@ -28,6 +28,10 @@ def main() -> None:
     shutil.copy2(WEB_DIR / "index.html", out_dir / "index.html")
     for f in DATA_GEO_DIR.glob("*.topojson"):
         shutil.copy2(f, out_dir / "geo" / f.name)
+    for gname in ("world_countries.geojson", "europe_nuts2.geojson"):
+        gp = DATA_GEO_DIR / gname
+        if gp.exists():
+            shutil.copy2(gp, out_dir / "geo" / gname)
 
     client = TestClient(app)
     ov = client.get("/api/national/overview").json()
@@ -56,6 +60,9 @@ def main() -> None:
     (out_dir / "static_api" / "histories.json").write_text(json.dumps(histories, ensure_ascii=False), encoding="utf-8")
     (out_dir / "static_api" / "audit.json").write_text(
         json.dumps(client.get("/api/audit/report").json(), ensure_ascii=False), encoding="utf-8"
+    )
+    (out_dir / "static_api" / "global_live.json").write_text(
+        json.dumps(client.get("/api/global/live").json(), ensure_ascii=False), encoding="utf-8"
     )
     print(f"Exported static ARTIC snapshot to {out_dir}")
 
