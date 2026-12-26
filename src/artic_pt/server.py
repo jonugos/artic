@@ -582,7 +582,7 @@ def get_audit_report():
 def get_global_live():
     p = DATA_GEO_DIR.parent / "cache" / "global_live_forecast_state.json"
     if not p.exists():
-        return JSONResponse({"world": {}, "europe_nuts2": {}})
+        return JSONResponse({"world": {}, "us_states": {}, "europe_nuts2": {}})
     return JSONResponse(_sanitize_json(json.loads(p.read_text(encoding="utf-8"))))
 
 
@@ -592,6 +592,22 @@ def get_global_validation():
     if not p.exists():
         return JSONResponse({})
     return JSONResponse(_sanitize_json(json.loads(p.read_text(encoding="utf-8"))))
+
+
+@app.get("/api/global/audit-ledger")
+def get_global_audit_ledger():
+    p = DATA_GEO_DIR.parent / "cache" / "methodological_audit_ledger.json"
+    if not p.exists():
+        return JSONResponse({})
+    return JSONResponse(_sanitize_json(json.loads(p.read_text(encoding="utf-8"))))
+
+
+@app.get("/api/geo/us-states")
+def get_geo_us_states():
+    p = DATA_GEO_DIR / "us_states.geojson"
+    if not p.exists():
+        raise HTTPException(status_code=404, detail="US states GeoJSON not cached yet")
+    return JSONResponse(json.loads(p.read_text(encoding="utf-8")))
 
 
 @app.post("/api/sync")
