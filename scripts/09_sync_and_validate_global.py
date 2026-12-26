@@ -24,7 +24,13 @@ COHORT_KEYS = [
 
 
 def main() -> None:
-    res = run_global_multiscale_pipeline(force_refresh=False, cfg=EngineConfig(), save_outputs=True, fetch_live_nwp=True, run_replays=True)
+    res = run_global_multiscale_pipeline(
+        force_refresh=False,
+        cfg=EngineConfig(run_competing_benchmarks=True),
+        save_outputs=True,
+        fetch_live_nwp=True,
+        run_replays=True,
+    )
 
     # Update final sweet-spot entry in methodological_audit_ledger.json if present
     ledger_p = DATA_CACHE_DIR / "methodological_audit_ledger.json"
@@ -81,8 +87,28 @@ def main() -> None:
     summary = {
         "generated_at": res["generated_at"],
         "n_unique_wmo_stations_cached": res["n_unique_wmo_stations_cached"],
-        "cohorts": {k: {"n_units": res[k]["n_units"], "crpss": res[k]["summary"]["mean_crpss_pct"], "bss": res[k]["summary"]["pooled_bss"], "cov95": res[k]["summary"]["mean_qp_95_coverage_pct"], "auc": res[k]["summary"]["pooled_roc_auc_15pct"]} for k in COHORT_KEYS},
-        "vulnerable_strata": res["vulnerable_strata"],
+        "cohorts": {
+            k: {
+                "n_units": res[k]["n_units"],
+                "pos_pct": res[k]["summary"]["pct_positive_crpss"],
+                "crpss": res[k]["summary"]["mean_crpss_pct"],
+                "med_crpss": res[k]["summary"]["median_crpss_pct"],
+                "rmse": res[k]["summary"]["mean_rmse_skill_pct"],
+                "expl_var_pct": res[k]["summary"]["explainable_non_poisson_var_pct"],
+                "bss": res[k]["summary"]["pooled_bss"],
+                "cov95": res[k]["summary"]["mean_qp_95_coverage_pct"],
+                "auc": res[k]["summary"]["pooled_roc_auc_15pct"],
+                "partition": res[k]["partition"],
+                "benchmarks": res[k]["competing_benchmarks"],
+            }
+            for k in COHORT_KEYS
+        },
+        "usa_madrid_check": {
+            "USA": res["tier1_global_weekly"]["per_unit"].get("USA"),
+            "ES30": res["tier2b_europe_nuts2"]["per_unit"].get("ES30"),
+            "GBR": res["tier1_global_weekly"]["per_unit"].get("GBR"),
+            "US-NY": res["tier2a_us_states"]["per_unit"].get("US-NY"),
+        },
         "realtime_2week": {k: v["horizons"] for k, v in res["realtime_2week_replays"].items()},
     }
     print(json.dumps(summary, indent=2))
