@@ -54,18 +54,28 @@ def _load_state(force_reload: bool = False) -> Dict[str, Any]:
     return _STATE_CACHE
 
 
+def _safe_sync(fn, conn, label: str) -> Dict[str, Any]:
+    try:
+        return fn(conn)
+    except Exception as exc:
+        return {"status": "skipped", "source": label, "error": str(exc)}
+
+
 def _run_full_sync_blocking() -> Dict[str, Any]:
+    """Sync live public forecast inputs first (fault-tolerant), then optional validation/contextual feeds."""
     conn = get_connection()
     try:
-        r_ipma = sync_ipma_live(conn)
-        r_sico = sync_evm_sico(conn)
-        r_w = sync_national_weather(conn)
-        r_aq = sync_air_quality(conn)
-        r_ev = sync_erviss_virology(conn)
-        r_sns = sync_sns_national(conn)
+        # Public inputs used at forecast calculation time (t_now -> D+14)
+        r_w = _safe_sync(sync_national_weather, conn, "weather_nwp")
+        r_ipma = _safe_sync(sync_ipma_live, conn, "ipma_live")
+        r_aq = _safe_sync(sync_air_quality, conn, "cams_aq")
+        r_sns = _safe_sync(sync_sns_national, conn, "sns_clinical")
+        r_sico = _safe_sync(sync_evm_sico, conn, "sico_consolidated")
+        # Optional validation / contextual surveillance feed (never required for forecast calculation)
+        r_ev = _safe_sync(sync_erviss_virology, conn, "erviss_validation")
         r_cc = run_champion_challenger_cycle(
             conn=conn,
-            cycle_label="cycle_live_auto_refresh",
+            cycle_label="artic_live_refresh",
             ridge_lambda=45.0,
             tune_lambda_cv=True,
             recency_half_life_yr=4.5,
@@ -74,6 +84,7 @@ def _run_full_sync_blocking() -> Dict[str, Any]:
             use_v3_calendar=True,
             use_smooth_splines=True,
             use_multihazard_v3=True,
+            use_elderly_exposure=True,
             cv_mode="rolling_4winter",
             enable_eb_pooling=True,
             enable_hybrid_lgbm=True,

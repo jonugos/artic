@@ -1,4 +1,4 @@
-"""Step 3: Execute 5-cycle autonomous multi-strata Champion-Challenger ablation benchmark (ARTIC v4.2)."""
+"""Step 3: Execute 5-stage architectural ablation and Champion-Challenger benchmark for ARTIC."""
 
 import json
 import sys
@@ -18,7 +18,7 @@ def main() -> None:
         conn.commit()
         cycles = [
             {
-                "cycle_label": "cycle_1_v21_geometric_ref",
+                "cycle_label": "stage_1_unweighted_ref",
                 "ridge_lambda": 12.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -34,7 +34,7 @@ def main() -> None:
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_2_elderly_exposure_4winter_cv",
+                "cycle_label": "stage_2_elderly_exposure_4winter_cv",
                 "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -50,7 +50,7 @@ def main() -> None:
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_3_stage1_mmt_multihazard",
+                "cycle_label": "stage_3_stage1_mmt_multihazard",
                 "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -66,7 +66,7 @@ def main() -> None:
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_4_structural_holiday_eb_pooling",
+                "cycle_label": "stage_4_structural_holiday_eb_pooling",
                 "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -82,7 +82,7 @@ def main() -> None:
                 "use_ipma_bias": True,
             },
             {
-                "cycle_label": "cycle_5_champion_v42_ed247_harvest_eb",
+                "cycle_label": "stage_5_full_artic",
                 "ridge_lambda": 45.0,
                 "tune_lambda_cv": True,
                 "recency_half_life_yr": 4.5,
@@ -111,7 +111,7 @@ def main() -> None:
             ORDER BY run_id
             """
         ).fetchall()
-        print("\n5-Cycle Self-Improvement Progression Table (ARTIC v4.2):")
+        print("\n5-Stage Architectural Ablation Table (ARTIC):")
         for r in rows:
             print(dict(r))
     finally:

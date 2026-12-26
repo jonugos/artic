@@ -174,9 +174,9 @@ def compute_artic_score(
 ) -> Tuple[np.ndarray, np.ndarray, Tuple[float, float, float, float]]:
     """Compute empirically calibrated composite ARTIC (0 - 100) risk index.
 
-    In v4.1 (signed_subfloor=True), preserves signed forward [t, t+1, t+2] expected excess/deficit
-    with a C1-smooth affine off-peak calibration (P50->24, P90->60, smooth tanh cushion below 6)
-    and operational crisis tail (P90->60, P97.5->80, smooth saturation toward 99).
+    Preserves signed forward [t, t+1, t+2] expected excess/deficit with a C1-smooth affine
+    off-peak calibration (P50->24, P90->60, smooth tanh cushion below 6) and operational
+    crisis tail (P90->60, P97.5->80, smooth saturation toward 99).
     """
     elderly_vuln = float(np.clip(elderly_pct / 23.0, 0.90, 1.18))
     phen_raw = np.vectorize(lambda c: PHENOMENON_HAZARD_BONUS.get(int(c), 0.0))(phenom_code)
@@ -1560,7 +1560,7 @@ def fit_serfling_and_dlnm(
     is_island: bool = False,
     compute_multistrata: bool = True,
 ) -> Dict[str, Any]:
-    """Fit recency-weighted Serfling + ARTIC v4.1 Two-Stage Bilateral Orthogonal Multi-Strata DLNM + calibrated indices."""
+    """Fit recency-weighted Serfling + ARTIC Two-Stage Bilateral Orthogonal Multi-Strata DLNM + calibrated indices."""
     pre = precompute_dlnm_fold(
         dates=dates,
         deaths=deaths,
@@ -1960,7 +1960,7 @@ def compute_national_models(
                 hw = 1.96 * np.sqrt(fit["phi_qp"] * np.maximum(pred_deaths, 0.25))
                 pred_lo = np.maximum(0.0, pred_deaths - hw)
                 pred_hi = pred_deaths + hw
-                champion_model = up.get("champion_family", "Hybrid-v4.4 (EB-DLNM+LGBM)")
+                champion_model = up.get("champion_family", "Hybrid (EB-DLNM+LGBM)")
             else:
                 pred_deaths = fit["pred_deaths"]
                 pred_excess = fit["pred_excess"]
@@ -1971,14 +1971,14 @@ def compute_national_models(
                 knots = tuple(fit["artic_knots"])
                 champion_model = up.get(
                     "champion_family",
-                    "EB-DLNM-v4.4" if u_pw > 0.0 else "DLNM-v4.4-MultiStrata",
+                    "EB-DLNM" if u_pw > 0.0 else "DLNM-MultiStrata",
                 )
 
             uls_results[uid] = {
                 "meta": u,
                 "bias_c": bias_c,
                 "champion_model": champion_model,
-                "link_mode": "eb_v44" if u_pw > 0.0 else "additive_v44",
+                "link_mode": "eb_dlnm" if u_pw > 0.0 else "additive_dlnm",
                 "tuned_lambda": u_lam,
                 "tuned_prior_weight": u_pw,
                 "tuned_ar_alpha": u_ar,
@@ -2061,8 +2061,8 @@ def compute_national_models(
             dist_results[did] = {
                 "meta": d,
                 "bias_c": 0.0,
-                "champion_model": "EB-DLNM-v4.4" if d_pw > 0.0 else "DLNM-v4.4-MultiStrata",
-                "link_mode": "eb_v44" if d_pw > 0.0 else "additive_v44",
+                "champion_model": "EB-DLNM" if d_pw > 0.0 else "DLNM-MultiStrata",
+                "link_mode": "eb_dlnm" if d_pw > 0.0 else "additive_dlnm",
                 "tuned_lambda": 160.0 if is_island_d else ridge_lambda,
                 "tuned_prior_weight": d_pw,
                 "tuned_ar_alpha": 0.25,
@@ -2215,7 +2215,7 @@ def serialize_model_state(state: Dict[str, Any], path: Path = MODEL_STATE_PATH) 
                 "meta": r["meta"],
                 "bias_c": r["bias_c"],
                 "champion_model": r["champion_model"],
-                "link_mode": r.get("link_mode", "additive_v4"),
+                "link_mode": r.get("link_mode", "additive_dlnm"),
                 "tuned_lambda": r.get("tuned_lambda", 45.0),
                 "tuned_prior_weight": r.get("tuned_prior_weight", 0.0),
                 "tuned_ar_alpha": r.get("tuned_ar_alpha", 0.0),

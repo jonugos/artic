@@ -26,7 +26,7 @@ O **ARTIC** introduz o indice composto **`ARTIC` (`0 - 100`)**, desenvolvido esp
 5. **Portal da Transparencia do SNS (`transparencia.sns.gov.pt`)**: Atividade gripal diaria nos Cuidados de Saude Primarios (`atendimentos-nos-csp-gripe`) e serie integral 24/7 de urgencias hospitalares (`atividade-sindrome-gripal-csh`, `2016 - presente`).
 6. **ECDC ERVISS (`EU-ECDC/Respiratory_viruses_weekly_data`)**: Positividade laboratorial semanal em Portugal para Influenza, VSR (RSV) e SARS-CoV-2 (`2022 - presente`).
 
-## Motor Autonomo Champion-Challenger (v4.4 Bilateral Multi-Estrato com Causalidade Tempo-Real)
+## Motor Autonomo Champion-Challenger (Bilateral Multi-Estrato em Tempo Real)
 
 - **Janela de Inverno:** 1 de dezembro a 31 de marco (sem datas anteriores a 1 de dezembro na linha temporal nem no historico multi-inverno).
 - **Exposicao Ponderada por Populacao Idosa (`>= 65a`):** Agrega a meteorologia e qualidade do ar (`PM2.5/NO2`) de todos os concelhos de cada ULS, Distrito e do proprio prior nacional do Continente ponderados por `Pop * (% >= 65a)`.

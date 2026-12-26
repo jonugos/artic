@@ -31,7 +31,7 @@ def run_once(skip_sync: bool = False) -> dict:
             sync_erviss_virology(conn)
             sync_sns_national(conn)
 
-        print("[ARTIC Recurring] Running nested-CV multi-family Champion-Challenger tournament (v4.2)...")
+        print("[ARTIC Recurring] Running nested-CV multi-family Champion-Challenger tournament...")
         res = run_champion_challenger_cycle(
             conn=conn,
             cycle_label="cycle_recurring_autonomous",

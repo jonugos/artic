@@ -231,7 +231,7 @@
 
     <div class="status-pill" id="nationalTrafficPill">A carregar dados...</div>
     <div class="spacer"></div>
-    <button class="pill-btn" id="btnArchModal" style="border:1px solid var(--border); color:#7dd3fc;" title="Arquitetura v4.4 e frescura dos dados em tempo real">Arquitetura</button>
+    <button class="pill-btn" id="btnArchModal" style="border:1px solid var(--border); color:#7dd3fc;" title="Arquitetura ARTIC e dados publicos usados no calculo da previsao">Arquitetura</button>
     <button class="sync-btn" id="btnSync" title="Sincronizar dados e auto-calibrar modelos">Sincronizar</button>
   </header>
 
@@ -282,11 +282,11 @@
   <div class="modal-backdrop" id="archModal">
     <div class="modal-card" style="max-width:740px; max-height:86vh; overflow-y:auto;">
       <div style="display:flex; justify-content:space-between; align-items:center;">
-        <strong style="font-size:15px; color:#7dd3fc;">ARTIC v4.4 - Arquitetura Operacional &amp; Dados Presentes Agora (As-Of Now)</strong>
+        <strong style="font-size:15px; color:#7dd3fc;">ARTIC - Arquitetura Operacional &amp; Dados Publicos no Calculo da Previsao</strong>
         <button class="nav-btn" id="btnCloseArchModal">Fechar</button>
       </div>
       <div class="section-card">
-        <div class="section-title">Estado dos Dados Disponiveis no Momento da Previsao (Sem Lookahead)</div>
+        <div class="section-title">Dados Publicos Disponiveis no Momento do Calculo (vs Metricas Apenas de Validacao)</div>
         <div id="archCutoffsBody" style="font-size:12px; line-height:1.55;">A carregar estado dos feeds...</div>
       </div>
       <div class="section-card">
@@ -1282,17 +1282,21 @@
       const ov = STATE.overview || {};
       const dc = ov.data_cutoffs || {};
       document.getElementById("archCutoffsBody").innerHTML = `
-        <table class="mini-table">
-          <thead><tr><th>Fonte de Dados Aberta</th><th>Ultimo Registo / Horizonte</th><th>Tratamento Operacional em Tempo-Real</th></tr></thead>
+        <div style="font-size:11px; font-weight:700; color:#38bdf8; margin-bottom:4px;">A. Dados Publicos Usados no Calculo da Previsao (t_now -&gt; D+14)</div>
+        <table class="mini-table" style="margin-bottom:8px;">
+          <thead><tr><th>Fonte Publica</th><th>Disponivel no Calculo</th><th>Papel na Previsao em Tempo Real</th></tr></thead>
           <tbody>
             <tr><td><strong>Open-Meteo / ECMWF NWP</strong></td><td>Ate <strong>${dc.weather_forecast_end_date || "-"}</strong> (+14d)</td><td>Observado &lt;= Hoje; previsao operacional NWP para D+1..D+14</td></tr>
             <tr><td><strong>IPMA Estacoes Fisicas</strong></td><td><strong>${(ov.national_kpis || {}).live_ipma_stations || 0} estacoes live</strong></td><td>Ajuste de vies termico local amortecido (0.35x)</td></tr>
             <tr><td><strong>CAMS Qualidade do Ar</strong></td><td>Ate <strong>${dc.aq_forecast_end_date || "-"}</strong> (+5d)</td><td>Previsao CAMS D+0..D+5 + decaimento AR(1) a mediana</td></tr>
-            <tr><td><strong>SNS Urgencias 24/7 (CSH)</strong></td><td>Ate <strong>${dc.sns_ed_csh_date || "-"}</strong> (~t-3d)</td><td>Anomalia vs mediana 365d + AR(1) convergente a mediana</td></tr>
-            <tr><td><strong>SNS Gripe CSP (ILI)</strong></td><td>Ate <strong>${dc.sns_csp_ili_date || "-"}</strong> (~t-4d)</td><td>Sem diluicao de zeros; projecao causal AR(1) ate D+14</td></tr>
-            <tr><td><strong>DGS eVM / SICO Mortalidade</strong></td><td>Consolidado ate <strong>${dc.sico_consolidated_date || ov.provisional_cutoff_date || "-"}</strong> (~t-3d)</td><td>Dias provisorios mascarados; estado AR causal 0.82^h</td></tr>
+            <tr><td><strong>SNS Urgencias 24/7 (CSH) &amp; CSP</strong></td><td>CSH <strong>${dc.sns_ed_csh_date || "-"}</strong> | CSP <strong>${dc.sns_csp_ili_date || "-"}</strong></td><td>Projecao causal AR(1) (failover meteorologico automatico se ausente)</td></tr>
+            <tr><td><strong>SICO Consolidado Historico</strong></td><td>Ate <strong>${dc.sico_consolidated_date || ov.provisional_cutoff_date || "-"}</strong> (~t-3d)</td><td>Apenas calibracao historica e estado AR causal (0.82^h); nunca usa dados futuros</td></tr>
           </tbody>
-        </table>`;
+        </table>
+        <div style="font-size:11px; font-weight:700; color:#94a3b8; margin-bottom:4px;">B. Metricas Usadas Exclusivamente para Validacao (Nao Necessarias no Calculo da Previsao)</div>
+        <div style="font-size:11px; color:var(--muted); line-height:1.45;">
+          Obitos SICO realizados pos-emissao (&gt;= t_now), estratos nacionais SICO (65+, 85+, Causas Naturais, Hospital vs Domicilio/ERPI, Concelhos semanais), virologia semanal ECDC ERVISS (atraso 7-10d) e arquivos historicos NWP ECMWF IFS (hindcast D+0..D+7).
+        </div>`;
       document.getElementById("archModal").classList.add("open");
     });
     document.getElementById("btnCloseArchModal").addEventListener("click", () => {

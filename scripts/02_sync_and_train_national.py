@@ -1,4 +1,4 @@
-"""Step 2: Synchronize all 4 national free open-data sources and train initial ARTIC models."""
+"""Step 2: Synchronize public operational forecast inputs (and optional validation feeds) and train ARTIC."""
 
 import json
 import sys
@@ -17,30 +17,51 @@ from artic_pt.data.weather_nwp import sync_national_weather
 from artic_pt.learning.self_improver import run_champion_challenger_cycle
 
 
+def _safe_sync(fn, conn, label: str):
+    try:
+        return fn(conn)
+    except Exception as exc:
+        return {"status": "skipped", "source": label, "error": str(exc)}
+
+
 def main() -> None:
     conn = get_connection()
     try:
-        print("[1/7] Syncing DGS eVM/SICO national mortality...")
-        print("  SICO:", json.dumps(sync_evm_sico(conn), ensure_ascii=False))
-        print("[2/7] Syncing IPMA Open Data (physical stations + district warnings)...")
-        print("  IPMA:", json.dumps(sync_ipma_live(conn), ensure_ascii=False))
-        print("[3/7] Syncing Open-Meteo National Synoptic Grid (11 biometeo vars)...")
-        print("  Weather:", json.dumps(sync_national_weather(conn), ensure_ascii=False))
-        print("[4/7] Syncing CAMS/Open-Meteo Air Quality (PM2.5/NO2)...")
-        print("  AQ:", json.dumps(sync_air_quality(conn), ensure_ascii=False))
-        print("[5/7] Syncing ECDC ERVISS Portugal Virology (Flu/RSV/SARS-CoV-2)...")
-        print("  ERVISS:", json.dumps(sync_erviss_virology(conn), ensure_ascii=False))
-        print("[6/7] Syncing Portal da Transparencia SNS (24/7 ED CSH + CSP)...")
-        print("  SNS:", json.dumps(sync_sns_national(conn), ensure_ascii=False))
-        print("[7/7] Running Initial Champion-Challenger Training...")
+        print("=== Public Operational Forecast Inputs (Available at Calculation Time t_now) ===")
+        print("[1/6] Syncing Open-Meteo National Synoptic Grid (+14d NWP forecast)...")
+        print("  Weather:", json.dumps(_safe_sync(sync_national_weather, conn, "weather"), ensure_ascii=False))
+        print("[2/6] Syncing IPMA Open Data (live physical stations + district warnings)...")
+        print("  IPMA:", json.dumps(_safe_sync(sync_ipma_live, conn, "ipma"), ensure_ascii=False))
+        print("[3/6] Syncing CAMS/Open-Meteo Air Quality (PM2.5/NO2 +5d forecast)...")
+        print("  AQ:", json.dumps(_safe_sync(sync_air_quality, conn, "aq"), ensure_ascii=False))
+        print("[4/6] Syncing Portal da Transparencia SNS (public 24/7 ED CSH + CSP ILI)...")
+        print("  SNS:", json.dumps(_safe_sync(sync_sns_national, conn, "sns"), ensure_ascii=False))
+        print("[5/6] Syncing DGS eVM/SICO historical consolidated mortality (<= t_now-3d + validation targets)...")
+        print("  SICO:", json.dumps(_safe_sync(sync_evm_sico, conn, "sico"), ensure_ascii=False))
+
+        print("=== Optional Contextual / Validation Feed (Not Used in Forecast Equations) ===")
+        print("[6/6] Syncing ECDC ERVISS Portugal Virology (contextual audit only)...")
+        print("  ERVISS:", json.dumps(_safe_sync(sync_erviss_virology, conn, "erviss"), ensure_ascii=False))
+
+        print("\nTraining ARTIC production model (rolling 4-winter inner CV, blind OOS audit)...")
         r_cc = run_champion_challenger_cycle(
             conn=conn,
-            cycle_label="cycle_1_baseline_dlnm",
-            ridge_lambda=12.0,
-            enable_hybrid_lgbm=False,
-            use_ipma_bias=False,
+            cycle_label="artic_production",
+            ridge_lambda=45.0,
+            tune_lambda_cv=True,
+            recency_half_life_yr=4.5,
+            include_dow=True,
+            tune_ar_cv=True,
+            use_v3_calendar=True,
+            use_smooth_splines=True,
+            use_multihazard_v3=True,
+            use_elderly_exposure=True,
+            cv_mode="rolling_4winter",
+            enable_eb_pooling=True,
+            enable_hybrid_lgbm=True,
+            use_ipma_bias=True,
         )
-        print("  Cycle 1:", json.dumps(r_cc, ensure_ascii=False))
+        print("  ARTIC Production Result:", json.dumps(r_cc, ensure_ascii=False))
         print("\nDatabase Summary:")
         print(json.dumps(get_db_summary(conn), indent=2, ensure_ascii=False))
     finally:
