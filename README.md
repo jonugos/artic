@@ -1,8 +1,8 @@
 # ARTIC: Adaptive Risk & Thermal Impact Climate Early-Warning System (Alerta de Risco Térmico e Impacto Climático)
 
 Plataforma aberta, interativa e autocalibrada de arquitetura **multi-escala (Global, Pan-Europeia e Local)** para vigilancia epidemiologica e previsao de risco de mortalidade associada ao frio e fenomenos meteorologicos adversos:
-- **Nivel 1 (Global):** `102` paises em ambos os hemisferios (`World Mortality Dataset` + `Meteostat WMO` + `Open-Meteo NWP +14d` + `World Bank >= 65a`).
-- **Nivel 2 (Pan-Europeu Sub-Nacional):** `211` regioes `NUTS-2` (`29` paises) e `751` distritos `NUTS-3` (`28` paises) via `Eurostat` + estacoes fisicas `WMO`.
+- **Nivel 1 (Global Semanal Continuo):** `40` paises soberanos em ambos os hemisferios (`OECD SDMX DF_MORTALITY` + `Eurostat` + `US CDC/NCHS`, `2015 - presente`, com estratificacao `>= 65a`, `GeoNames cities15000`, `NASA POWER MERRA-2 QV2M`, `Meteostat WMO`, `WHO FluNet`, `ECDC ERVISS`, e ensemble `ECMWF IFS` de `51` membros).
+- **Nivel 2 (Sub-Nacional Transatlantico & Distrital):** `53` jurisdicoes dos EUA (`US CDC/NCHS 2014 - presente` + hospitalizacoes semanais `CDC NHSN`), `206` regioes europeias `NUTS-2` e `746` distritos `NUTS-3` (`Eurostat` + `ECDC ERVISS` + motor multiplicativo Log-NB2 Cross-Basis DLNM-BLUP).
 - **Nivel 3 (Clinico-Sindromico Diario de Alta Resolucao - Portugal):** **41 Regioes de Saude [39 ULS do Continente + SRS Acores + SESARAM Madeira]**, **20 Distritos/RA** e **308 Concelhos CAOP 2025**.
 
 ## Indice Proprio: `ARTIC` (Índice ARTIC - Alerta de Risco Térmico e Impacto Climático, 0 - 100)

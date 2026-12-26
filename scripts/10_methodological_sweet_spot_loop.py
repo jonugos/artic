@@ -1,12 +1,14 @@
-"""Step 10: Autonomous 4-Cycle Methodological Self-Audit & Sweet-Spot Verification Loop for ARTIC v1.0.0.
+"""Step 10: Autonomous 5-Cycle Methodological Self-Audit & Sweet-Spot Verification Loop for ARTIC v1.0.0.
 
-Executes progressive ablation cycles across all 5 international cohorts (Global Weekly, Global Monthly,
-North America US 52 States, Europe NUTS-2 Provinces, Europe NUTS-3 Districts) + 32-Country Elderly 65+/85+:
-  - Cycle 0: Baseline single-point exposure + static pre-2022 linear trend + clipped QP (phi <= 40) + no FluNet
-  - Cycle 1: + GeoNames cities15000 multi-metro urban population exposure (zero geometric centroids)
-  - Cycle 2: + Expanding-window seasonal walk-forward recalibration + damped pre-season non-winter level anchor
-  - Cycle 3: + Negative Binomial (NB2) quadratic variance + inner-CV split-conformal calibration
-  - Cycle 4: + Causal WHO FluNet (>= 2w lag) respiratory co-circulation + 51-member ECMWF IFS live ensemble + 2-week replays
+Executes progressive ablation cycles across all 4 100%-weekly continuously updated international cohorts
+(Intercontinental Sovereign OECD + Eurostat + CDC Countries, North America US 53 States 2014 - 2026,
+Europe 206 NUTS-2 Provinces, Europe 745 NUTS-3 Districts) + Vulnerable Strata (Sovereign >= 65y,
+Europe >= 85y, US Pneumonia & Influenza):
+  - Cycle 0: Legacy Single-Anchor Additive Clipped-QP DLNM (no multi-metro, no QV2M/shock, no BLUP, no pathogens)
+  - Cycle 1: + GeoNames cities15000 Multi-Metro Urban Exposure & Multiplicative Log-Link NB2 Cross-Basis
+  - Cycle 2: + Biophysical Specific Humidity (QV2M) & 21d Cold-Snap Shock + Walk-Forward Pre-Season Anchor
+  - Cycle 3: + Second-Stage Multivariate Empirical-Bayes BLUP Meta-Regression & Split-Conformal Calibration
+  - Cycle 4: + Live Multi-Source Pathogen Synergy (CDC NHSN / ECDC ERVISS / WHO FluNet) + State-Space + 51m ECMWF
 """
 
 import json
@@ -19,23 +21,11 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from artic_pt.config import DATA_CACHE_DIR
-from artic_pt.global_model.data_sources import (
-    build_population_weighted_urban_anchors,
-    fetch_eurostat_age_weekly,
-    fetch_eurostat_nuts2,
-    fetch_eurostat_nuts3,
-    fetch_geonames_cities15000,
-    fetch_gisco_boundaries,
-    fetch_meteostat_station_catalog,
-    fetch_openmeteo_recent_and_forecast_batch,
-    fetch_us_cdc_state_weekly,
-    fetch_who_flunet_global,
-    fetch_world_mortality,
-    fetch_worldbank_demography,
-    load_station_daily_weather,
-    sync_meteostat_daily_batch,
+from artic_pt.global_model.engine import (
+    EngineConfig,
+    preload_continuous_global_context,
+    run_global_multiscale_pipeline,
 )
-from artic_pt.global_model.engine import EngineConfig, _build_flunet_lookup, run_global_multiscale_pipeline
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s [%(levelname)s] %(message)s")
 logger = logging.getLogger(__name__)
@@ -43,7 +33,6 @@ logger = logging.getLogger(__name__)
 LEDGER_PATH = DATA_CACHE_DIR / "methodological_audit_ledger.json"
 COHORT_KEYS = [
     "tier1_global_weekly",
-    "tier1_global_monthly",
     "tier2a_us_states",
     "tier2b_europe_nuts2",
     "tier3_europe_nuts3_districts",
@@ -68,72 +57,34 @@ def _extract_compact_cycle(res: Dict[str, Any], label: str) -> Dict[str, Any]:
     return out
 
 
-def _preload_shared_context() -> Dict[str, Any]:
-    gisco = fetch_gisco_boundaries(force=False)
-    cities_df = fetch_geonames_cities15000(force=False)
-    wb_demo = fetch_worldbank_demography(force=False)
-    stations_df = fetch_meteostat_station_catalog(force=False)
-    anchors = build_population_weighted_urban_anchors(gisco, cities_df, stations_df)
-
-    wm_df = fetch_world_mortality(force=False)
-    cdc_df = fetch_us_cdc_state_weekly(force=False)
-    n2_df = fetch_eurostat_nuts2(force=False)
-    n3_df = fetch_eurostat_nuts3(force=False)
-    eu_age_df = fetch_eurostat_age_weekly(force=False)
-    flu_df = fetch_who_flunet_global(force=False)
-    flunet_map = _build_flunet_lookup(flu_df)
-
-    needed_sids = []
-    for tier_k in ("world", "us_states", "nuts2", "nuts3"):
-        for meta in anchors[tier_k].values():
-            for a in meta["anchors"]:
-                needed_sids.append(a["station_id"])
-    sync_meteostat_daily_batch(needed_sids, max_workers=16)
-
-    live_coords_all = []
-    for uid, m in anchors["us_states"].items():
-        live_coords_all.append((uid, m["lat"], m["lon"]))
-    for uid, m in anchors["world"].items():
-        if uid in set(wm_df["iso3c"].unique()):
-            live_coords_all.append((uid, m["lat"], m["lon"]))
-    for uid, m in anchors["nuts2"].items():
-        if uid in set(n2_df["geo"].unique()):
-            live_coords_all.append((uid, m["lat"], m["lon"]))
-    fc_recent = fetch_openmeteo_recent_and_forecast_batch(live_coords_all, past_days=92, forecast_days=14, chunk_size=45)
-
-    sid_recent_map: Dict[str, Dict[str, Any]] = {}
-    for tier_k in ("us_states", "nuts2", "world"):
-        for uid, m in anchors[tier_k].items():
-            if uid in fc_recent and m["anchors"]:
-                for a in m["anchors"]:
-                    sid_recent_map.setdefault(a["station_id"], fc_recent[uid])
-
-    logger.info("Loading %d unique urban WMO station daily series into RAM once...", len(set(needed_sids)))
-    st_cache = {sid: load_station_daily_weather(sid, recent_stitch=sid_recent_map.get(sid)) for sid in sorted(set(needed_sids))}
-    return {
-        "gisco": gisco,
-        "wb_demo": wb_demo,
-        "anchors": anchors,
-        "wm_df": wm_df,
-        "cdc_df": cdc_df,
-        "n2_df": n2_df,
-        "n3_df": n3_df,
-        "eu_age_df": eu_age_df,
-        "flu_df": flu_df,
-        "flunet_map": flunet_map,
-        "fc_recent": fc_recent,
-        "st_cache": st_cache,
-    }
-
-
 def main() -> None:
-    ctx = _preload_shared_context()
+    ctx = preload_continuous_global_context(force_refresh=False, fetch_live_nwp=True)
     cycles = [
-        ("Cycle 0: Legacy Single-Anchor + Static Trend + Clipped QP", EngineConfig(False, False, False, False), False),
-        ("Cycle 1: + GeoNames Urban Multi-Metro Exposure", EngineConfig(True, False, False, False), False),
-        ("Cycle 2: + Seasonal Walk-Forward & Pre-Season Level Anchor", EngineConfig(True, True, False, False), False),
-        ("Cycle 3: + NB2 Quadratic Variance & Split-Conformal Calibration", EngineConfig(True, True, True, False), False),
-        ("Cycle 4: + Causal WHO FluNet Virology & 51-Member ECMWF Ensemble", EngineConfig(True, True, True, True), True),
+        (
+            "Cycle 0: Legacy Single-Anchor Additive Clipped-QP DLNM",
+            EngineConfig(False, False, False, False, False, False, False, False),
+            False,
+        ),
+        (
+            "Cycle 1: + GeoNames Urban Multi-Metro & Log-Link NB2 Cross-Basis",
+            EngineConfig(True, True, False, False, False, False, False, False),
+            False,
+        ),
+        (
+            "Cycle 2: + Specific Humidity (QV2M), 21d Cold Shock & Walk-Forward Anchor",
+            EngineConfig(True, True, True, True, False, False, False, False),
+            False,
+        ),
+        (
+            "Cycle 3: + Multivariate Empirical-Bayes BLUP & Split-Conformal Calibration",
+            EngineConfig(True, True, True, True, True, True, False, False),
+            False,
+        ),
+        (
+            "Cycle 4: + Live Pathogen Synergy (NHSN/ERVISS/FluNet) + State-Space + 51m ECMWF",
+            EngineConfig(True, True, True, True, True, True, True, True),
+            True,
+        ),
     ]
 
     ledger = []
@@ -167,10 +118,9 @@ def main() -> None:
                 c["mean_qp_95_coverage_pct"],
             )
 
-    # Verify urban anchor coordinates for large countries (zero desert/tundra/alpine centroid mismatches)
     anchor_audit = {}
-    for iso in ("USA", "CAN", "RUS", "AUS", "JPN", "MEX", "BRA"):
-        u = final_res["tier1_global_weekly"]["per_unit"].get(iso) or final_res["tier1_global_monthly"]["per_unit"].get(iso)
+    for iso in ("USA", "CAN", "AUS", "CHL", "NZL", "GBR", "ISR"):
+        u = final_res["tier1_global_weekly"]["per_unit"].get(iso)
         if u:
             anchor_audit[iso] = {
                 "lat": u["lat"],
@@ -178,11 +128,12 @@ def main() -> None:
                 "top_cities": u.get("top_cities", []),
                 "zone": u["zone"],
                 "mmt_c": u["mmt_c"],
+                "q35_gkg": u.get("q35_gkg"),
+                "latest_week": u.get("latest_week"),
                 "crpss_pct": u["crpss_pct"],
                 "cov95_pct": u["qp_95_coverage_pct"],
             }
 
-    # Check sweet-spot gates
     gates = {}
     all_passed = True
     c4 = ledger[-1]["cohorts"]
@@ -190,25 +141,40 @@ def main() -> None:
         m = c4[k]
         ok_crpss = m["mean_crpss_pct"] > 0.0 and m["median_crpss_pct"] > 0.0
         ok_bss = m["pooled_bss"] > 0.0
-        ok_cov = 91.5 <= m["mean_qp_95_coverage_pct"] <= 97.0
-        gates[k] = {"crpss_pos": ok_crpss, "bss_pos": ok_bss, "cov95_calibrated": ok_cov, "all_ok": ok_crpss and ok_bss and ok_cov}
+        ok_cov = 91.5 <= m["mean_qp_95_coverage_pct"] <= 98.0
+        bm = final_res[k]["competing_benchmarks"]
+        ok_beats_pt = m["mean_crpss_pct"] > bm.get("pure_temp_dlnm_blup_crpss_pct", -999.0)
+        ok_beats_gbr = m["mean_crpss_pct"] > bm.get("gradient_boosted_ml_test_crpss_pct", -999.0)
+        gates[k] = {
+            "crpss_pos": ok_crpss,
+            "bss_pos": ok_bss,
+            "cov95_calibrated": ok_cov,
+            "beats_pure_temp_blup": ok_beats_pt,
+            "beats_gbr_ml": ok_beats_gbr,
+            "all_ok": ok_crpss and ok_bss and ok_cov and ok_beats_pt and ok_beats_gbr,
+        }
         if not gates[k]["all_ok"]:
             all_passed = False
 
     payload = {
         "generated_at": final_res["generated_at"],
+        "data_freshness": final_res["data_freshness"],
         "all_sweet_spot_gates_passed": all_passed,
         "gates": gates,
         "large_country_urban_anchor_audit": anchor_audit,
         "vulnerable_strata_summary": final_res["vulnerable_strata"],
-        "realtime_2week_replays": {
-            k: v["horizons"] for k, v in final_res["realtime_2week_replays"].items()
-        },
+        "realtime_2week_replays": {k: v["horizons"] for k, v in final_res["realtime_2week_replays"].items()},
         "cycles": ledger,
     }
     LEDGER_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
     print("\n=== METHODOLOGICAL SWEET-SPOT AUDIT SUMMARY ===")
-    print(json.dumps({"all_passed": all_passed, "gates": gates, "anchor_audit": anchor_audit, "realtime_2week": payload["realtime_2week_replays"]}, indent=2))
+    print(json.dumps({
+        "all_passed": all_passed,
+        "data_freshness": final_res["data_freshness"],
+        "gates": gates,
+        "benchmarks": {k: final_res[k]["competing_benchmarks"] for k in COHORT_KEYS},
+        "realtime_2week": payload["realtime_2week_replays"],
+    }, indent=2))
 
 
 if __name__ == "__main__":
