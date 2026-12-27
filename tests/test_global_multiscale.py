@@ -8,13 +8,56 @@ import pandas as pd
 from artic_pt.config import DATA_CACHE_DIR
 from artic_pt.global_model.data_sources import dewpoint_to_qv2m_gkg
 from artic_pt.global_model.engine import (
+    _build_pathogen_lookups,
     _estimate_nb2_params,
     _fit_multivariate_blup_meta,
+    _nb2_params_from_mean_sd,
     bioclimatic_zone,
     brier_skill_score,
     crps_gaussian,
+    crps_nb2,
     crpss_score,
+    nb2_intervals_and_pit,
 )
+from scipy.stats import nbinom
+
+
+def test_crps_nb2_matches_exact_discrete_pmf_sum():
+    y = np.array([12.0, 45.0, 180.0])
+    mu = np.array([15.0, 40.0, 170.0])
+    sig = np.array([5.5, 9.5, 22.0])
+    approx = crps_nb2(y, mu, sig)
+    n, p = _nb2_params_from_mean_sd(mu, sig)
+    exact = []
+    for yi, ni, pi in zip(y, n, p):
+        k_max = int(nbinom.ppf(0.9999, ni, pi)) + 15
+        ks = np.arange(0, k_max + 1)
+        cdf = nbinom.cdf(ks, ni, pi)
+        exact.append(float(np.sum((cdf - (ks >= yi).astype(float)) ** 2)))
+    rel_err = np.abs(approx - np.array(exact)) / np.maximum(np.array(exact), 1e-6)
+    assert float(np.max(rel_err)) < 0.015, f"crps_nb2 diverged from exact PMF sum: {rel_err}"
+
+
+def test_nb2_intervals_asymmetric_and_pit_bounded():
+    y = np.array([8.0, 22.0, 120.0])
+    mu = np.array([10.0, 20.0, 115.0])
+    sig = np.array([5.0, 7.0, 18.0])
+    lo, hi, pit = nb2_intervals_and_pit(y, mu, sig, seed=7)
+    assert np.all(lo >= 0.0)
+    assert np.all(hi > mu)
+    assert np.all((pit >= 0.0) & (pit <= 1.0))
+
+
+def test_zero_leakage_pathogen_lookup_ignores_future_spike():
+    tks = [f"2022-W{w:02d}" for w in range(1, 53)] + [f"2024-W{w:02d}" for w in range(1, 21)]
+    nhsn_base = pd.DataFrame({"unit_id": "US-XX", "time_key": tks, "resp_adm": [10.0] * 52 + [10.0] * 20})
+    nhsn_spike = nhsn_base.copy()
+    nhsn_spike.loc[nhsn_spike["time_key"] >= "2024-W10", "resp_adm"] = 9999.0
+    empty_f = pd.DataFrame(columns=["COUNTRY_CODE", "time_key", "pos_rate", "log_det"])
+    empty_e = pd.DataFrame(columns=["iso3", "time_key", "pos_comp", "ili_rate", "ari_rate"])
+    _, _, m0 = _build_pathogen_lookups(empty_f, empty_e, nhsn_base)
+    _, _, m1 = _build_pathogen_lookups(empty_f, empty_e, nhsn_spike)
+    assert abs(m0["US-XX"]["2024-W05"] - m1["US-XX"]["2024-W05"]) < 1e-9, "Future spike leaked into past normalization!"
 
 
 def test_crps_and_crpss_proper_scoring():
@@ -67,6 +110,7 @@ def test_multivariate_blup_precision_shrinkage():
     betas = np.column_stack([0.05 + 0.002 * meta[:, 0], np.full(12, 0.03)])
     vars_mat = np.vstack([np.full((11, 2), 0.0002), np.array([[0.25, 0.25]])])
     out = _fit_multivariate_blup_meta(uids, meta, betas, vars_mat)
+    assert "_meta_diagnostics" in out
     assert out["R11"]["blup_shrink_w"][0] > out["R0"]["blup_shrink_w"][0]
     assert out["R11"]["blup_shrink_w"][0] > 0.5
 

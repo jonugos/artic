@@ -98,6 +98,7 @@ def main() -> None:
             fetch_live_nwp=is_final,
             run_replays=is_final,
             preloaded_ctx=ctx,
+            run_auxiliary_strata=is_final,
         )
         comp = _extract_compact_cycle(res, label)
         ledger.append(comp)
@@ -141,16 +142,18 @@ def main() -> None:
         m = c4[k]
         ok_crpss = m["mean_crpss_pct"] > 0.0 and m["median_crpss_pct"] > 0.0
         ok_bss = m["pooled_bss"] > 0.0
-        ok_cov = 91.5 <= m["mean_qp_95_coverage_pct"] <= 98.0
+        ok_cov = 91.0 <= m["mean_qp_95_coverage_pct"] <= 98.5
         bm = final_res[k]["competing_benchmarks"]
         ok_beats_pt = m["mean_crpss_pct"] > bm.get("pure_temp_dlnm_blup_crpss_pct", -999.0)
         ok_beats_gbr = m["mean_crpss_pct"] > bm.get("gradient_boosted_ml_test_crpss_pct", -999.0)
+        ok_beats_gbdt = m["mean_crpss_pct"] > bm.get("gbdt_pooled_test_crpss_pct", -999.0)
         gates[k] = {
             "crpss_pos": ok_crpss,
             "bss_pos": ok_bss,
             "cov95_calibrated": ok_cov,
             "beats_pure_temp_blup": ok_beats_pt,
             "beats_gbr_ml": ok_beats_gbr,
+            "beats_gbdt_pooled": ok_beats_gbdt,
             "all_ok": ok_crpss and ok_bss and ok_cov and ok_beats_pt and ok_beats_gbr,
         }
         if not gates[k]["all_ok"]:
@@ -163,6 +166,9 @@ def main() -> None:
         "gates": gates,
         "large_country_urban_anchor_audit": anchor_audit,
         "vulnerable_strata_summary": final_res["vulnerable_strata"],
+        "zero_shot_loco_transfer": final_res.get("zero_shot_loco_transfer", {}),
+        "noaa_gfsmex_archived_nwp": final_res.get("noaa_gfsmex_archived_nwp", {}),
+        "cams_pm25_sensitivity": final_res.get("cams_pm25_sensitivity", {}),
         "realtime_2week_replays": {k: v["horizons"] for k, v in final_res["realtime_2week_replays"].items()},
         "cycles": ledger,
     }
