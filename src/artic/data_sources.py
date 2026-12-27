@@ -1,15 +1,12 @@
-"""Zero-key, rate-limit-free continuously updated open data connectors for Global Sovereign (OECD + Eurostat + US CDC),
-North American (US CDC/NCHS 53 Jurisdictions, 2014 - Dec 2026), and Pan-European (Eurostat NUTS-2/NUTS-3 Districts
-& Age-Stratified 65+/85+) ARTIC tiers.
+"""Open-access public data connectors for ARTIC (Assessment of Respiratory and Thermal Impact from Cold).
 
-Forecast-time inputs use GeoNames cities15000 population-weighted urban centers (never geometric polygon centroids),
-elevation-screened Meteostat Bulk WMO CDN daily station archives (2015 - 2026) gap-filled with NASA POWER MERRA-2
-daily meteorology and Specific Humidity (QV2M, g/kg), live Open-Meteo past_days=92 + 14d operational NWP forecasts
-(with dew_point_2m_mean converted to QV2M), 51-member ECMWF IFS 0.25 deg 14-day NWP ensembles (Tmean, Tmin, Tdew),
-and multi-source weekly respiratory surveillance (US CDC NHSN state hospital admissions, ECDC ERVISS sentinel
-positivity and ILI/ARI consultation rates, and WHO FluNet global virology, all strictly lagged >= 2 weeks).
-Continuously updated weekly mortality registries (OECD SDMX DF_MORTALITY, US CDC/NCHS, Eurostat) are used strictly
-for historical calibration and blind retrospective validation with automatic provisional right-censoring gates.
+Ingests continuously updated weekly mortality registries (Eurostat 2000 - 2026, Statistics Canada 2010 - 2026,
+US CDC/NCHS 2014 - 2026, OECD SDMX 2015 - 2026), official pre-holdout resident demographic denominators
+(Eurostat demo_r_pjangrp3, US Census Bureau 2022, Statistics Canada 17-10-0005-01, World Bank),
+GeoNames cities15000 population-weighted urban exposure anchors (zero geometric polygon centroids),
+daily meteorology (Meteostat WMO stations fused with NASA POWER MERRA-2 2000 - 2026),
+real archived operational NOAA NCEP GFS-MEX 00 UTC forecasts (all 53 US jurisdictions, D+1 - D+8),
+live 51-member ECMWF IFS 14-day ensembles, and weekly respiratory surveillance (CDC NHSN, ECDC ERVISS, WHO FluNet 2000 - 2026).
 """
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -29,7 +26,7 @@ import requests
 from shapely.geometry import Point, shape
 from shapely.strtree import STRtree
 
-from artic_pt.config import DATA_CACHE_DIR, DATA_GEO_DIR
+from artic.config import DATA_CACHE_DIR, DATA_GEO_DIR
 
 logger = logging.getLogger(__name__)
 
@@ -68,24 +65,23 @@ OPENMETEO_ENSEMBLE_URL = "https://ensemble-api.open-meteo.com/v1/ensemble"
 OPENMETEO_PREV_RUNS_URL = "https://previous-runs-api.open-meteo.com/v1/forecast"
 OPENMETEO_AIR_QUALITY_URL = "https://air-quality-api.open-meteo.com/v1/air-quality"
 IEM_MOS_URL = "https://mesonet.agron.iastate.edu/cgi-bin/request/mos.py"
+US_CENSUS_AGE_CSV_URL = "https://www2.census.gov/programs-surveys/popest/datasets/2020-2023/state/asrh/sc-est2023-agesex-civ.csv"
+STATCAN_POP_AGE_ZIP_URL = "https://www150.statcan.gc.ca/n1/tbl/csv/17100005-eng.zip"
 
-NOAA_GFSMEX_FLAGSHIP_STATIONS: Dict[str, str] = {
-    "US-NY": "KJFK",
-    "US-CA": "KLAX",
-    "US-IL": "KORD",
-    "US-TX": "KIAH",
-    "US-PA": "KPHL",
-    "US-MA": "KBOS",
-    "US-GA": "KATL",
-    "US-FL": "KMIA",
-    "US-MI": "KDTW",
-    "US-MN": "KMSP",
-    "US-WA": "KSEA",
-    "US-CO": "KDEN",
-    "US-AZ": "KPHX",
-    "US-DC": "KDCA",
-    "US-MO": "KSTL",
+NOAA_GFSMEX_US_53_STATIONS: Dict[str, str] = {
+    "US-AL": "KBHM", "US-AK": "PANC", "US-AZ": "KPHX", "US-AR": "KLIT", "US-CA": "KLAX",
+    "US-CO": "KDEN", "US-CT": "KBDL", "US-DE": "KILG", "US-DC": "KDCA", "US-FL": "KMIA",
+    "US-GA": "KATL", "US-HI": "PHNL", "US-ID": "KBOI", "US-IL": "KORD", "US-IN": "KIND",
+    "US-IA": "KDSM", "US-KS": "KICT", "US-KY": "KSDF", "US-LA": "KMSY", "US-ME": "KPWM",
+    "US-MD": "KBWI", "US-MA": "KBOS", "US-MI": "KDTW", "US-MN": "KMSP", "US-MS": "KJAN",
+    "US-MO": "KSTL", "US-MT": "KBIL", "US-NE": "KOMA", "US-NV": "KLAS", "US-NH": "KMHT",
+    "US-NJ": "KEWR", "US-NM": "KABQ", "US-NY": "KJFK", "US-NYC": "KLGA", "US-NC": "KCLT",
+    "US-ND": "KFAR", "US-OH": "KCMH", "US-OK": "KOKC", "US-OR": "KPDX", "US-PA": "KPHL",
+    "US-PR": "TJSJ", "US-RI": "KPVD", "US-SC": "KCAE", "US-SD": "KFSD", "US-TN": "KBNA",
+    "US-TX": "KIAH", "US-UT": "KSLC", "US-VT": "KBTV", "US-VA": "KRIC", "US-WA": "KSEA",
+    "US-WV": "KCRW", "US-WI": "KMKE", "US-WY": "KCYS",
 }
+NOAA_GFSMEX_FLAGSHIP_STATIONS = NOAA_GFSMEX_US_53_STATIONS
 
 CA_PROVINCE_NAME_TO_CODE: Dict[str, str] = {
     "Alberta": "AB",
@@ -627,12 +623,20 @@ def build_population_weighted_urban_anchors(
 
 
 def fetch_statcan_weekly_mortality(force: bool = False) -> pd.DataFrame:
-    """Fetch Statistics Canada official weekly death counts (Table 13-10-0768-01, national CAN + 10 provinces, 2015 - 2026)."""
+    """Fetch Statistics Canada official weekly death counts (Table 13-10-0768-01, national CAN + 10 provinces, 2010 - 2026)."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "statcan_weekly.parquet"
-    if force or not path.exists():
-        logger.info("Fetching Statistics Canada weekly mortality (13100768-eng.zip, Canada + 10 provinces)...")
-        r = requests.get(STATCAN_WEEKLY_ZIP_URL, timeout=45)
+    needs_refresh = force or (not path.exists())
+    if not needs_refresh:
+        try:
+            chk = pd.read_parquet(path, columns=["year"])
+            if int(chk["year"].min()) > 2010:
+                needs_refresh = True
+        except Exception:
+            needs_refresh = True
+    if needs_refresh:
+        logger.info("Fetching Statistics Canada weekly mortality (13100768-eng.zip, 2010 - 2026)...")
+        r = requests.get(STATCAN_WEEKLY_ZIP_URL, timeout=60)
         r.raise_for_status()
         with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
             df = pd.read_csv(
@@ -643,7 +647,7 @@ def fetch_statcan_weekly_mortality(force: bool = False) -> pd.DataFrame:
         df = df[df["Sex"] == "Both sexes"].copy()
         df["VALUE"] = pd.to_numeric(df["VALUE"], errors="coerce")
         df["end_date"] = pd.to_datetime(df["REF_DATE"], errors="coerce")
-        df = df[(df["end_date"] >= pd.Timestamp("2014-01-01")) & df["VALUE"].notna()].copy()
+        df = df[(df["end_date"] >= pd.Timestamp("2010-01-01")) & df["VALUE"].notna()].copy()
         geo_clean = df["GEO"].astype(str).str.replace(", place of occurrence", "", regex=False).str.strip()
         df["geo_name"] = geo_clean
         name_to_uid = {"Canada": "CAN", **{k: f"CA-{v}" for k, v in CA_PROVINCE_NAME_TO_CODE.items()}}
@@ -698,8 +702,8 @@ def fetch_oecd_eu_sovereign_weekly(force: bool = False, min_latest_week: str = "
     needs_refresh = force or (not path.exists())
     if not needs_refresh:
         try:
-            chk = pd.read_parquet(path, columns=["is_active_feed", "source"])
-            if "STATCAN" not in set(chk["source"].dropna().unique()):
+            chk = pd.read_parquet(path, columns=["is_active_feed", "source", "year"])
+            if "STATCAN" not in set(chk["source"].dropna().unique()) or int(chk["year"].min()) > 2005:
                 needs_refresh = True
         except Exception:
             needs_refresh = True
@@ -884,33 +888,61 @@ def _decode_eurostat_jsonstat(jd: Dict[str, Any], extra_dim: Optional[str] = Non
 
 
 def fetch_eurostat_nuts2(force: bool = False) -> pd.DataFrame:
-    """Fetch Eurostat weekly mortality for European NUTS-2 regions (2015-W01 .. latest)."""
+    """Fetch Eurostat weekly mortality for European NUTS-2 regions (2000-W01 .. latest)."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "eurostat_nuts2_weekly.parquet"
-    if force or not path.exists():
-        logger.info("Fetching Eurostat demo_r_mwk2_ts (NUTS-2 weekly mortality)...")
-        url = f"{EUROSTAT_BASE}/demo_r_mwk2_ts?sex=T&sinceTimePeriod=2015-W01"
-        r = requests.get(url, timeout=45)
-        r.raise_for_status()
-        df = _decode_eurostat_jsonstat(r.json())
-        df = df[(df["geo"].str.len() == 4) & (~df["geo"].str.endswith("ZZ"))].copy()
+    needs_refresh = force or (not path.exists())
+    if not needs_refresh:
+        try:
+            chk = pd.read_parquet(path, columns=["time_str"])
+            if str(chk["time_str"].min()) > "2005-W01":
+                needs_refresh = True
+        except Exception:
+            needs_refresh = True
+    if needs_refresh:
+        chunks = [("2000-W01", "2007-W52"), ("2008-W01", "2015-W53"), ("2016-W01", None)]
+        parts = []
+        for s_wk, e_wk in chunks:
+            url = f"{EUROSTAT_BASE}/demo_r_mwk2_ts?sex=T&sinceTimePeriod={s_wk}"
+            if e_wk:
+                url += f"&untilTimePeriod={e_wk}"
+            logger.info("Fetching Eurostat demo_r_mwk2_ts chunk %s..%s...", s_wk, e_wk or "latest")
+            r = requests.get(url, timeout=60)
+            r.raise_for_status()
+            df_c = _decode_eurostat_jsonstat(r.json())
+            df_c = df_c[(df_c["geo"].str.len() == 4) & (~df_c["geo"].str.endswith("ZZ"))].copy()
+            parts.append(df_c)
+        df = pd.concat(parts, ignore_index=True).drop_duplicates(subset=["geo", "time_str"])
         df.to_parquet(path, index=False)
     return pd.read_parquet(path)
 
 
 def fetch_eurostat_nuts3(force: bool = False) -> pd.DataFrame:
-    """Fetch Eurostat weekly mortality for European NUTS-3 districts in 3 fast chunks (2015 - latest)."""
+    """Fetch Eurostat weekly mortality for European NUTS-3 districts in 7 fast chunks (2000 - latest)."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "eurostat_nuts3_weekly.parquet"
-    if force or not path.exists():
-        chunks = [("2015-W01", "2018-W52"), ("2019-W01", "2022-W52"), ("2023-W01", None)]
+    needs_refresh = force or (not path.exists())
+    if not needs_refresh:
+        try:
+            chk = pd.read_parquet(path, columns=["time_str"])
+            if str(chk["time_str"].min()) > "2005-W01":
+                needs_refresh = True
+        except Exception:
+            needs_refresh = True
+    if needs_refresh:
+        chunks = [
+            ("2000-W01", "2003-W52"), ("2004-W01", "2007-W52"),
+            ("2008-W01", "2011-W52"), ("2012-W01", "2015-W53"),
+            ("2016-W01", "2019-W52"), ("2020-W01", "2023-W52"),
+            ("2024-W01", None),
+        ]
         parts = []
         for s_wk, e_wk in chunks:
             url = f"{EUROSTAT_BASE}/demo_r_mwk3_t?sinceTimePeriod={s_wk}"
             if e_wk:
                 url += f"&untilTimePeriod={e_wk}"
             logger.info("Fetching Eurostat demo_r_mwk3_t chunk %s..%s...", s_wk, e_wk or "latest")
-            r = requests.get(url, timeout=45)
+            r = requests.get(url, timeout=60)
             r.raise_for_status()
             df_c = _decode_eurostat_jsonstat(r.json())
             df_c = df_c[(df_c["geo"].str.len() == 5) & (~df_c["geo"].str.endswith("ZZZ"))].copy()
@@ -921,13 +953,25 @@ def fetch_eurostat_nuts3(force: bool = False) -> pd.DataFrame:
 
 
 def fetch_eurostat_age_weekly(force: bool = False) -> pd.DataFrame:
-    """Fetch Eurostat age-stratified weekly deaths (demo_r_mwk_05) for TOTAL, AGE_65P, and AGE_85P across 32 EU countries."""
+    """Fetch Eurostat age-stratified weekly deaths (demo_r_mwk_05, 2000 - latest) for TOTAL, AGE_65P, and AGE_85P."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "eurostat_age_weekly.parquet"
-    if force or not path.exists():
+    needs_refresh = force or (not path.exists())
+    if not needs_refresh:
+        try:
+            chk = pd.read_parquet(path, columns=["time_str"])
+            if str(chk["time_str"].min()) > "2005-W01":
+                needs_refresh = True
+        except Exception:
+            needs_refresh = True
+    if needs_refresh:
         age_bands = ["TOTAL", "Y65-69", "Y70-74", "Y75-79", "Y80-84", "Y85-89", "Y_GE90"]
         age_q = "&".join(f"age={a}" for a in age_bands)
-        chunks = [("2015-W01", "2019-W52"), ("2020-W01", "2023-W52"), ("2024-W01", None)]
+        chunks = [
+            ("2000-W01", "2004-W53"), ("2005-W01", "2009-W53"),
+            ("2010-W01", "2014-W52"), ("2015-W01", "2019-W52"),
+            ("2020-W01", "2023-W52"), ("2024-W01", None),
+        ]
         parts = []
         for s_wk, e_wk in chunks:
             url = f"{EUROSTAT_BASE}/demo_r_mwk_05?sex=T&{age_q}&sinceTimePeriod={s_wk}"
@@ -1145,13 +1189,21 @@ def fetch_ecdc_erviss_weekly(force: bool = False) -> pd.DataFrame:
 
 
 def fetch_who_flunet_global(force: bool = False) -> pd.DataFrame:
-    """Fetch WHO FluNet global weekly Influenza + RSV surveillance (130+ countries, 2015 - Dec 2026)."""
+    """Fetch WHO FluNet global weekly Influenza + RSV surveillance (190 countries, 2000 - 2026)."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "who_flunet_weekly.parquet"
-    if force or not path.exists():
-        logger.info("Fetching WHO FluNet global weekly respiratory surveillance (2015 - 2026)...")
+    needs_refresh = force or (not path.exists())
+    if not needs_refresh:
+        try:
+            chk = pd.read_parquet(path, columns=["ISO_YEAR"])
+            if int(chk["ISO_YEAR"].min()) > 2005:
+                needs_refresh = True
+        except Exception:
+            needs_refresh = True
+    if needs_refresh:
+        logger.info("Fetching WHO FluNet global weekly respiratory surveillance (2000 - 2026)...")
         parts = []
-        for y0, y1 in [(2015, 2017), (2018, 2020), (2021, 2023), (2024, 2026)]:
+        for y0, y1 in [(2000, 2004), (2005, 2009), (2010, 2014), (2015, 2017), (2018, 2020), (2021, 2023), (2024, 2026)]:
             url = (
                 f"{WHO_FLUNET_URL}?$select=COUNTRY_CODE,ISO2,ISO_YEAR,ISO_WEEK,SPEC_PROCESSED_NB,INF_ALL,RSV,RSV_PROCESSED"
                 f"&$filter=ISO_YEAR ge {y0} and ISO_YEAR le {y1}&$top=45000"
@@ -1287,7 +1339,7 @@ def _fetch_one_nasa_power_cell(cell: Tuple[float, float], end_ymd: str, force: b
     if out_p.exists() and not force:
         try:
             df = pd.read_parquet(out_p)
-            if len(df) >= 3000:
+            if len(df) >= 8500 and str(df["date"].min()) <= "2000-01-15":
                 return cell, df
         except Exception:
             pass
@@ -1299,11 +1351,11 @@ def _fetch_one_nasa_power_cell(cell: Tuple[float, float], end_ymd: str, force: b
                 "community": "SB",
                 "latitude": clat,
                 "longitude": clon,
-                "start": "20150101",
+                "start": "20000101",
                 "end": end_ymd,
                 "format": "JSON",
             },
-            timeout=35,
+            timeout=45,
         )
         if r.status_code != 200:
             return cell, None
@@ -1347,13 +1399,15 @@ def sync_nasa_power_synoptic_grid(
         p = NASA_POWER_DAILY_DIR / f"{c[0]:.1f}_{c[1]:.1f}.parquet"
         if p.exists() and not force:
             try:
-                out[c] = pd.read_parquet(p)
-                continue
+                df_c = pd.read_parquet(p)
+                if len(df_c) >= 8500 and str(df_c["date"].min()) <= "2000-01-15":
+                    out[c] = df_c
+                    continue
             except Exception:
                 pass
         need_dl.append(c)
     if need_dl:
-        logger.info("Fetching %d unique 1.5-deg NASA POWER MERRA-2 daily cells (2015 - %s)...", len(need_dl), end_ymd)
+        logger.info("Fetching %d unique 1.5-deg NASA POWER MERRA-2 daily cells (2000 - %s)...", len(need_dl), end_ymd)
         with ThreadPoolExecutor(max_workers=max_workers) as ex:
             futs = {ex.submit(_fetch_one_nasa_power_cell, c, end_ymd, force): c for c in need_dl}
             for fut in as_completed(futs):
@@ -1366,7 +1420,7 @@ def sync_nasa_power_synoptic_grid(
 
 def load_station_daily_weather(
     sid: str,
-    start_date: str = "2015-01-01",
+    start_date: str = "2000-01-01",
     end_date: str = "2027-01-15",
     elev_m: float = 50.0,
     nasa_df: Optional[pd.DataFrame] = None,
@@ -1648,48 +1702,50 @@ def compute_canadian_province_elderly_index(statcan_df: pd.DataFrame, national_e
 
 
 def fetch_noaa_gfsmex_archived_nwp(
-    start_ts: str = "2023-10-15T00:00Z",
-    end_ts: str = "2026-12-15T00:00Z",
+    start_ts: str = "2023-09-01T00:00Z",
+    end_ts: str = "2026-12-22T00:00Z",
     station_map: Optional[Dict[str, str]] = None,
     force: bool = False,
 ) -> pd.DataFrame:
-    """Fetch REAL archived operational NOAA NCEP GFS-MEX 00 UTC forecast runs (D+1, D+3, D+5, D+7) via IEM MOS archive."""
+    """Fetch archived operational NOAA NCEP GFS-MEX 00 UTC forecasts (all daily leads D+1..D+8) across US jurisdictions."""
     _ensure_dirs()
     path = GLOBAL_CACHE_DIR / "noaa_gfsmex_archived_nwp.parquet"
-    st_map = station_map or NOAA_GFSMEX_FLAGSHIP_STATIONS
+    st_map = station_map or NOAA_GFSMEX_US_53_STATIONS
     existing_df = pd.DataFrame()
     done_ids: set = set()
     if path.exists() and not force:
         try:
             existing_df = pd.read_parquet(path)
             if not existing_df.empty and "unit_id" in existing_df.columns:
-                done_ids = set(existing_df["unit_id"].unique())
+                for uid_k, g_u in existing_df.groupby("unit_id"):
+                    leads_u = set(g_u["lead_d"].unique())
+                    if {1, 2, 3, 4, 5, 6, 7, 8}.issubset(leads_u) and str(g_u["date"].min()) <= "2023-09-15":
+                        done_ids.add(str(uid_k))
         except Exception:
             existing_df = pd.DataFrame()
             done_ids = set()
 
-    missing = [(uid, st) for uid, st in st_map.items() if uid not in done_ids]
+    missing = [(uid, st) for uid, st in sorted(st_map.items()) if uid not in done_ids]
     new_parts: List[pd.DataFrame] = []
     if missing:
-        logger.info("Fetching REAL archived operational NOAA GFS-MEX (D+1..D+7) for %d flagship US hubs...", len(missing))
+        logger.info("Fetching archived operational NOAA GFS-MEX (D+1..D+8) for %d US jurisdictions...", len(missing))
         for idx, (uid, st_code) in enumerate(missing):
             if idx > 0:
-                time.sleep(1.6)
+                time.sleep(1.7)
             txt = None
-            for attempt in range(3):
+            for attempt in range(4):
                 try:
                     r = requests.get(
                         IEM_MOS_URL,
                         params={"station": st_code, "model": "MEX", "sts": start_ts, "ets": end_ts, "format": "csv"},
                         timeout=45,
                     )
-                    if r.status_code == 200 and len(r.text) > 200:
+                    if r.status_code == 200 and len(r.text) > 400 and "Too many requests" not in r.text[:120]:
                         txt = r.text
                         break
-                    if r.status_code == 429:
-                        time.sleep(3.5 * (attempt + 1))
+                    time.sleep(3.5 * (attempt + 1))
                 except Exception:
-                    time.sleep(2.0 * (attempt + 1))
+                    time.sleep(2.5 * (attempt + 1))
             if not txt:
                 logger.warning("NOAA GFS-MEX skipped %s (%s)", uid, st_code)
                 continue
@@ -1698,10 +1754,9 @@ def fetch_noaa_gfsmex_archived_nwp(
                 raw["runtime_dt"] = pd.to_datetime(raw["runtime"], errors="coerce")
                 raw["ftime_dt"] = pd.to_datetime(raw["ftime"], errors="coerce")
                 raw = raw.dropna(subset=["runtime_dt", "ftime_dt"]).copy()
-                # Keep 00 UTC operational runs
                 raw = raw[raw["runtime_dt"].dt.hour == 0].copy()
                 raw["lead_d"] = np.round((raw["ftime_dt"] - raw["runtime_dt"]).dt.total_seconds() / 86400.0).astype(int)
-                raw = raw[raw["lead_d"].isin([1, 3, 5, 7])].copy()
+                raw = raw[raw["lead_d"].isin([1, 2, 3, 4, 5, 6, 7, 8])].copy()
                 raw["date"] = raw["ftime_dt"].dt.strftime("%Y-%m-%d")
                 for c in ("n_x", "tmp", "dpt"):
                     raw[c] = (pd.to_numeric(raw[c], errors="coerce") - 32.0) * (5.0 / 9.0)
@@ -1717,6 +1772,10 @@ def fetch_noaa_gfsmex_archived_nwp(
                 agg["unit_id"] = str(uid)
                 agg["station"] = str(st_code)
                 new_parts.append(agg[["unit_id", "station", "date", "lead_d", "tavg", "tmin", "qv2m"]])
+                if len(new_parts) % 12 == 0:
+                    comb_i = pd.concat([existing_df] + new_parts, ignore_index=True) if not existing_df.empty else pd.concat(new_parts, ignore_index=True)
+                    comb_i = comb_i.drop_duplicates(subset=["unit_id", "date", "lead_d"], keep="last").sort_values(["unit_id", "lead_d", "date"]).reset_index(drop=True)
+                    comb_i.to_parquet(path, index=False)
             except Exception as exc:
                 logger.warning("NOAA GFS-MEX parse error for %s (%s): %s", uid, st_code, exc)
 
@@ -1728,50 +1787,63 @@ def fetch_noaa_gfsmex_archived_nwp(
     return existing_df
 
 
-def fetch_us_cdc_state_elderly_index(force: bool = False) -> Dict[str, float]:
-    """Derive strictly pre-holdout (< 2023-10-01) US state elderly vulnerability index (% >= 65y proxy) from CDC y5bj-9g5w."""
+def fetch_us_census_state_elderly_share(force: bool = False) -> Dict[str, float]:
+    """Fetch official pre-holdout (2022) US Census resident population share aged >= 65 years by state."""
     _ensure_dirs()
-    path = GLOBAL_CACHE_DIR / "us_state_elderly_index.json"
+    path = GLOBAL_CACHE_DIR / "us_census_elderly_share.json"
     if force or not path.exists():
-        logger.info("Fetching US CDC y5bj-9g5w pre-holdout state age-group deaths for sub-national aging heterogeneity...")
-        rows: List[Dict[str, Any]] = []
-        offset = 0
-        while True:
-            r = requests.get(
-                CDC_AGE_Y5BJ_URL,
-                params={
-                    "$where": "type='Unweighted' AND week_ending_date >= '2018-01-01T00:00:00.000' AND week_ending_date < '2023-10-01T00:00:00.000'",
-                    "$select": "jurisdiction,age_group,sum(number_of_deaths) as tot_deaths",
-                    "$group": "jurisdiction,age_group",
-                    "$limit": 5000,
-                    "$offset": offset,
-                },
-                timeout=30,
-            )
-            r.raise_for_status()
-            batch = r.json()
-            if not batch:
-                break
-            rows.extend(batch)
-            if len(batch) < 5000:
-                break
-            offset += 5000
-        if not rows:
-            path.write_text("{}", encoding="utf-8")
-            return {}
-        df = pd.DataFrame(rows)
-        df["tot_deaths"] = pd.to_numeric(df["tot_deaths"], errors="coerce").fillna(0.0)
-        df["code"] = df["jurisdiction"].map(US_STATE_NAME_TO_CODE)
-        df = df.dropna(subset=["code"]).copy()
-        df["is_65p"] = df["age_group"].isin(["65-74 years", "75-84 years", "85 years and older"])
-        grp = df.groupby("code").apply(
-            lambda g: float(g.loc[g["is_65p"], "tot_deaths"].sum()) / max(float(g["tot_deaths"].sum()), 1.0),
-            include_groups=False,
-        )
-        mean_share = float(grp.mean()) if len(grp) else 0.75
-        out = {f"US-{code}": round(float(np.clip(17.6 * (val / max(mean_share, 0.2)), 10.5, 26.5)), 2) for code, val in grp.items()}
-        path.write_text(json.dumps(out, indent=2), encoding="utf-8")
+        logger.info("Fetching official US Census Bureau 2022 state population age structure...")
+        r = requests.get(US_CENSUS_AGE_CSV_URL, timeout=45)
+        r.raise_for_status()
+        df = pd.read_csv(io.StringIO(r.text), low_memory=False)
+        df = df[(df["SUMLEV"] == 40) & (df["SEX"] == 0)].copy()
+        df["AGE"] = pd.to_numeric(df["AGE"], errors="coerce")
+        df["POP"] = pd.to_numeric(df["POPEST2022_CIV"], errors="coerce")
+        out: Dict[str, float] = {}
+        for name, grp in df.groupby("NAME"):
+            code = US_STATE_NAME_TO_CODE.get(str(name).strip())
+            if not code:
+                continue
+            tot = float(grp.loc[grp["AGE"] == 999, "POP"].sum())
+            p65 = float(grp.loc[(grp["AGE"] >= 65) & (grp["AGE"] < 999), "POP"].sum())
+            if tot > 0 and p65 > 0:
+                out[f"US-{code}"] = round(100.0 * p65 / tot, 2)
+        if "US-NY" in out:
+            out["US-NYC"] = out["US-NY"]
+        # Puerto Rico official 2022 share from World Bank (PRI)
+        wb = fetch_worldbank_demography(force=False)
+        out["US-PR"] = round(float((wb.get("PRI") or {}).get("elderly_pct", 22.8)), 2)
+        path.write_text(json.dumps(dict(sorted(out.items())), indent=2), encoding="utf-8")
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def fetch_statcan_provincial_elderly_share(force: bool = False) -> Dict[str, float]:
+    """Fetch official pre-holdout (2022) Statistics Canada Table 17-10-0005-01 resident population share >= 65 years."""
+    _ensure_dirs()
+    path = GLOBAL_CACHE_DIR / "statcan_provincial_elderly_share.json"
+    if force or not path.exists():
+        logger.info("Fetching official Statistics Canada 17-10-0005-01 (2022) provincial population age structure...")
+        r = requests.get(STATCAN_POP_AGE_ZIP_URL, timeout=60)
+        r.raise_for_status()
+        with zipfile.ZipFile(io.BytesIO(r.content)) as zf:
+            csv_name = [n for n in zf.namelist() if n.endswith(".csv") and "MetaData" not in n][0]
+            df = pd.read_csv(zf.open(csv_name), low_memory=False, usecols=["REF_DATE", "GEO", "Gender", "Age group", "VALUE"])
+        df["REF_DATE"] = pd.to_numeric(df["REF_DATE"], errors="coerce")
+        df["VALUE"] = pd.to_numeric(df["VALUE"], errors="coerce")
+        df = df[(df["REF_DATE"] == 2022) & (df["Gender"].astype(str).str.contains("Total|Both", case=False, na=False))].copy()
+        out: Dict[str, float] = {}
+        for prov_name, pcode in CA_PROVINCE_NAME_TO_CODE.items():
+            grp = df[df["GEO"].astype(str).str.strip() == prov_name]
+            tot_r = grp[grp["Age group"].astype(str).str.strip().str.lower() == "all ages"]["VALUE"]
+            p65_r = grp[grp["Age group"].astype(str).str.strip().str.lower().isin({"65 years and older", "65 years and over"})]["VALUE"]
+            if not tot_r.empty and not p65_r.empty and float(tot_r.iloc[0]) > 0:
+                out[f"CA-{pcode}"] = round(100.0 * float(p65_r.iloc[0]) / float(tot_r.iloc[0]), 2)
+        path.write_text(json.dumps(dict(sorted(out.items())), indent=2), encoding="utf-8")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+# Backwards-compatible alias pointing directly to official Census resident shares
+fetch_us_cdc_state_elderly_index = fetch_us_census_state_elderly_share
 
 
 def fetch_openmeteo_previous_runs_nwp(
