@@ -1,26 +1,21 @@
-"""ARTIC (Assessment of Respiratory and Thermal Impact from Cold):
-Canonical Two-Stage Negative Binomial (NB2) Tensor-Product Cross-Basis DLNM
-and Cholesky REML Multivariate Meta-Regression (mixmeta BLUP) Engine.
+"""ARTIC (Assessment of Respiratory and Thermal Impact from Cold): weekly probabilistic forecasting engine.
 
-Implements:
-- Non-overlapping primary sub-national validation dataset (N = 809: 746 European NUTS-3 districts + 63 US/Canada regions)
-  plus nested multi-scale spatial aggregation hierarchy (ADM-3 NUTS-3 -> ADM-2 NUTS-2 -> ADM-0 Sovereign, n = 39)
-- Multi-decade homogeneous weekly training archives (2000 - 2026 Europe/FluNet/Weather, 2010 - 2026 Canada,
-  2014 - 2026 US, 2015 - 2026 non-EU OECD) with official pre-holdout (2022) resident % >= 65y census denominators
-- Mortality-derived empirical MMT & MMP via 3-df natural cubic B-spline + Cholesky REML multivariate BLUP
-- Canonical 2 x 3 daily tensor-product cold cross-basis (Gasparrini, Stat Med 2010; logknots over 0 - 28d)
-  with exact analytical 1D cumulative RR(T) and 2D exposure-lag surface RR(T - MMT, lag) extraction
-- Exact Stage-1 Negative Binomial (NB2) log-likelihood maximization with observed inverse Fisher covariance V_r
-- Stage-2 Cholesky-parameterized Restricted Maximum Likelihood (REML) multivariate meta-regression (Sera et al. 2019)
-- Nested scientific model hierarchy (M0 -> M1 -> M2 -> M3 -> M4) + Causal-AR, GBR-Local, and Pooled Poisson GBDT
-- Exact discrete NB2 CRPS (96-pt Laio-Tamea), Weighted Interval Score (WIS) decomposition (Bracher et al. 2021),
-  NB2 Logarithmic Score, nominal 50%/95% asymmetric NB2 prediction intervals, randomized discrete PIT (Czado et al. 2009),
-  and EuroMOMO z >= 2.0 / >= +15% surge warning verification with Wilson 95% reliability CIs
-- Rolling-origin multi-winter validation (2023/24, 2024/25, 2025/26 separately & pooled)
-- Real archived operational NOAA NCEP GFS-MEX 00 UTC verification (53 US jurisdictions, D+1..D+8) with BC-30 bias correction
-- Leave-one-country-out (LOCO) spatial external validation across all 39 countries
-- Six pre-specified sensitivity audits (2000-2023 vs 2015-2023 depth, BC-30 gain, reporting lag 2/3/4w,
-  CAMS PM2.5 co-exposure, stalled registry ISR inclusion, and controlled meteorological error-propagation curve)
+Two-stage model:
+- Stage 1, per region: penalised Negative Binomial (NB2) regression of weekly deaths on a 2 x 3 cold cross-basis
+  (quadratic in the sub-MMT deficit scaled by the region's training cold range, times a 3-column log-lag basis
+  over 0 - 28 days), orthogonalised humidity-deficit and 21-day cold-shock terms, lagged respiratory surveillance,
+  a secular spline and seasonal harmonics.
+- Stage 2: Cholesky-parameterised REML multivariate meta-regression (Sera et al. 2019) of the Stage-1 thermal and
+  pathogen coefficient vectors on climate and demographic meta-predictors; BLUPs are used for prediction.
+- Forecast: rolling seasonal baseline re-anchored before each winter with a GLM log-offset, multiplied by the
+  thermal and pathogen terms and a lagged mortality residual state (3-week registration delay); NB2 predictive
+  distribution with dispersion tuned on an inner window.
+
+Evaluation layers: nested models M0 - M4 and machine-learning benchmarks; external naive climatology reference;
+country- or division-clustered bootstrap; observed-weather (perfect prognosis), persistence (no forecast) and
+archived GFS-MEX weather scenarios; leave-one-country-out transfer; untouched temporal replication (training
+before 2016-10-01, winters 2016/17 - 2019/20); proper scoring (discrete NB2 CRPS, WIS decomposition, log score,
+PIT, interval coverage, surge reliability).
 """
 
 from dataclasses import dataclass
@@ -32,7 +27,6 @@ from typing import Any, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 from scipy.optimize import minimize
-from scipy.special import erf, gammaln
 from scipy.stats import nbinom, norm, wilcoxon
 from sklearn.ensemble import GradientBoostingRegressor, HistGradientBoostingRegressor
 from sklearn.metrics import average_precision_score, roc_auc_score
@@ -49,9 +43,8 @@ from artic.data_sources import (
     fetch_geonames_cities15000,
     fetch_gisco_boundaries,
     fetch_meteostat_station_catalog,
-    fetch_noaa_gfsmex_archived_nwp,
+    fetch_noaa_gfsmex_daily_localday,
     fetch_oecd_eu_sovereign_weekly,
-    fetch_openmeteo_ecmwf_ensemble_batch,
     fetch_openmeteo_recent_and_forecast_batch,
     fetch_statcan_provincial_elderly_share,
     fetch_statcan_weekly_mortality,
@@ -276,6 +269,60 @@ def _bootstrap_paired_ci_p(vals: np.ndarray, n_boot: int = 10000, seed: int = 42
     }
 
 
+US_CENSUS_DIVISION = {
+    "CT": "NE", "ME": "NE", "MA": "NE", "NH": "NE", "RI": "NE", "VT": "NE",
+    "NJ": "MA", "NY": "MA", "PA": "MA",
+    "IL": "ENC", "IN": "ENC", "MI": "ENC", "OH": "ENC", "WI": "ENC",
+    "IA": "WNC", "KS": "WNC", "MN": "WNC", "MO": "WNC", "NE": "WNC", "ND": "WNC", "SD": "WNC",
+    "DE": "SA", "DC": "SA", "FL": "SA", "GA": "SA", "MD": "SA", "NC": "SA", "SC": "SA", "VA": "SA", "WV": "SA", "PR": "SA",
+    "AL": "ESC", "KY": "ESC", "MS": "ESC", "TN": "ESC",
+    "AR": "WSC", "LA": "WSC", "OK": "WSC", "TX": "WSC",
+    "AZ": "MTN", "CO": "MTN", "ID": "MTN", "MT": "MTN", "NV": "MTN", "NM": "MTN", "UT": "MTN", "WY": "MTN",
+    "AK": "PAC", "CA": "PAC", "HI": "PAC", "OR": "PAC", "WA": "PAC",
+}
+CA_REGION = {"NL": "ATL", "NS": "ATL", "NB": "ATL", "PE": "ATL", "QC": "QC", "ON": "ON", "MB": "PRA", "SK": "PRA", "AB": "PRA", "BC": "BC"}
+
+
+def spatial_cluster_id(uid: str, country: str) -> str:
+    """Cluster for resampling: country for European and sovereign units, census division / region in North America."""
+    if uid.startswith("US-"):
+        return "US-" + US_CENSUS_DIVISION.get(uid[3:], uid[3:])
+    if uid.startswith("CA-"):
+        return "CA-" + CA_REGION.get(uid[3:], uid[3:])
+    return str(country)
+
+
+def cluster_bootstrap_mean(vals: np.ndarray, clusters: List[str], n_boot: int = 5000, seed: int = 42) -> Dict[str, Any]:
+    """Cluster (block) bootstrap of a unit-weighted mean: whole clusters are resampled with replacement so that
+    spatially correlated units (districts sharing weather, viruses and registries) are not treated as independent.
+    The p-value is the two-sided bootstrap proportion of resampled means on the opposite side of zero."""
+    v = np.asarray(vals, dtype=float)
+    cl = np.asarray(clusters)
+    ok = np.isfinite(v)
+    v, cl = v[ok], cl[ok]
+    if len(v) == 0:
+        return {"mean": 0.0, "ci95": [0.0, 0.0], "p_value": 1.0, "n_units": 0, "n_clusters": 0}
+    labs, inv = np.unique(cl, return_inverse=True)
+    k = len(labs)
+    sums = np.bincount(inv, weights=v, minlength=k)
+    cnts = np.bincount(inv, minlength=k).astype(float)
+    m = float(np.mean(v))
+    if k < 3:
+        return {"mean": round(m, 2), "ci95": [round(m, 2), round(m, 2)], "p_value": 1.0, "n_units": int(len(v)), "n_clusters": int(k)}
+    rng = np.random.default_rng(seed)
+    idx = rng.integers(0, k, size=(n_boot, k))
+    bm = sums[idx].sum(axis=1) / np.maximum(cnts[idx].sum(axis=1), 1.0)
+    lo, hi = np.percentile(bm, [2.5, 97.5])
+    p_two = 2.0 * min(float(np.mean(bm <= 0.0)), float(np.mean(bm >= 0.0)))
+    return {
+        "mean": round(m, 2),
+        "ci95": [round(float(lo), 2), round(float(hi), 2)],
+        "p_value": float(max(min(p_two, 1.0), 1.0 / n_boot)),
+        "n_units": int(len(v)),
+        "n_clusters": int(k),
+    }
+
+
 def _diebold_mariano_hac_p(loss_a: np.ndarray, loss_b: np.ndarray, lag: int = 4) -> Tuple[float, float]:
     d = np.asarray(loss_b, dtype=float) - np.asarray(loss_a, dtype=float)
     d = d[np.isfinite(d)]
@@ -373,16 +420,16 @@ def _natural_cubic_spline_3df(x: np.ndarray, knots: Tuple[float, float, float, f
 
 
 def build_log_lag_basis(max_lag: int = 28) -> np.ndarray:
-    """Canonical 3-df log-lag basis W_lag in R^{(max_lag+1) x 3} (Gasparrini logknots at lags 2 and 8 days).
+    """3-df log-lag basis W_lag in R^{(max_lag+1) x 3} for the 0 - 28 day cold lag window.
 
-    Partition-of-unity non-negative cubic B-spline-like basis in log(lag + 1) over [0, log(29)]
-    so columns sum to 1 at every lag and each column has unit total weight (sum_l w_k(l) = 1),
-    yielding clean, identifiable acute (0-3d), sub-acute (3-12d), and delayed (12-28d) lag weights.
+    Three Gaussian bumps on the scale v = log(1 + lag) / log(1 + max_lag), centred at v = 0.12, 0.50 and 0.88
+    (lags of about 0.5, 4.4 and 18.4 days; widths 0.22, 0.24, 0.24), normalised to a partition of unity at every
+    lag and then column-wise to unit total weight (sum_l w_k(l) = 1). The columns therefore represent acute,
+    sub-acute and delayed components, and the cumulative 0 - 28 day log-RR equals the row sum of the 2 x 3
+    coefficient matrix.
     """
     lags = np.arange(max_lag + 1, dtype=float)
     u = np.log1p(lags) / math.log1p(max_lag)  # u in [0, 1]
-    u1 = math.log1p(2.0) / math.log1p(max_lag)   # ~0.326
-    u2 = math.log1p(8.0) / math.log1p(max_lag)   # ~0.652
     # Smooth quadratic partition-of-unity basis on log-lag axis
     b0 = np.exp(-0.5 * ((u - 0.12) / 0.22) ** 2)
     b1 = np.exp(-0.5 * ((u - 0.50) / 0.24) ** 2)
@@ -535,7 +582,128 @@ def aggregate_multi_metro_exposure(
         "spline_knots": [round(float(v), 2) for v in k_acc],
         "zone": bioclimatic_zone(lat, win_acc, prcp_acc, mmt_c=mmt_acc),
     }
-    return agg, clim_meta
+    # Population-weighted unit-level daily weather retained (from 400 days before the cutoff onward) so that
+    # target-week weather can be replaced by forecast, persistence, or perturbed scenarios at evaluation time.
+    keep_d = dt >= (cutoff_ts - pd.Timedelta(days=400))
+    daily_out = {
+        "date": pd.DatetimeIndex(dt[keep_d]).normalize(),
+        "tavg": daily.loc[keep_d, "tavg"].to_numpy(dtype=np.float32),
+        "qv2m": daily.loc[keep_d, "qv2m"].to_numpy(dtype=np.float32),
+    }
+    return agg, clim_meta, daily_out
+
+
+# =============================================================================
+# TARGET-WEEK WEATHER SCENARIOS (OBSERVED, PERSISTENCE, ARCHIVED NWP, PERTURBED)
+# =============================================================================
+
+_K_QV = np.exp(-0.5 * ((np.arange(15, dtype=float) - 5.5) / 3.5) ** 2)
+_K_QV = _K_QV / _K_QV.sum()
+_K_SH = np.exp(-np.arange(8, dtype=float) / 2.5)
+_K_SH = _K_SH / _K_SH.sum()
+_SCN_COLS = ("cb_00", "cb_01", "cb_02", "cb_10", "cb_11", "cb_12", "dry_qv", "shock21")
+
+
+def _within_week_conv(e: np.ndarray, kern: np.ndarray) -> np.ndarray:
+    """Mean over the 7 target days of the causal convolution of within-week differences e (7,) with kern."""
+    out = np.zeros(7, dtype=float)
+    for j in range(7):
+        idx = np.arange(0, j + 1)
+        lag = j - idx
+        ok = lag < len(kern)
+        out[j] = float(np.sum(e[idx[ok]] * kern[lag[ok]]))
+    return float(np.mean(out))
+
+
+def weekly_weather_scenario_deltas(
+    daily: Dict[str, Any],
+    clim: Dict[str, Any],
+    week_starts: List[pd.Timestamp],
+    scen_fn,
+) -> Dict[pd.Timestamp, np.ndarray]:
+    """Exact change in the weekly design columns when the 7 days of each target week are replaced by a scenario.
+
+    Days before the week start keep observed weather (they are known at issue time). Because the cross-basis,
+    humidity and shock terms are causal daily convolutions averaged over the week, only lags that fall inside
+    the target week change. Returns {week_start: delta over (cb_00, cb_01, cb_02, cb_10, cb_11, cb_12, dry_qv, shock21)}.
+    scen_fn(week_start, t_obs7, q_obs7, t_prior, q_prior) must return (t_scn7, q_scn7) or None if unavailable.
+    """
+    dates = daily["date"]
+    pos = pd.Series(np.arange(len(dates)), index=dates)
+    pos = pos[~pos.index.duplicated(keep="last")]
+    tavg = np.asarray(daily["tavg"], dtype=float)
+    qv = np.asarray(daily["qv2m"], dtype=float)
+    mmt = float(clim["mmt_c"])
+    scale = max(float(clim.get("cold_scale_c", 10.0)), 8.0)
+    q35 = float(clim.get("q35_gkg", 4.0))
+
+    def _f(t: np.ndarray) -> np.ndarray:
+        u = np.maximum(0.0, mmt - t) / scale
+        return np.column_stack([u, u * u])
+
+    def _dry(t: np.ndarray, q: np.ndarray) -> np.ndarray:
+        return (np.maximum(0.0, q35 - q) / max(q35, 1.0)) * (t < mmt).astype(float)
+
+    def _shock(prior: np.ndarray, wk: np.ndarray) -> np.ndarray:
+        out = np.zeros(7, dtype=float)
+        hist = list(prior[-21:])
+        for j in range(7):
+            h = np.asarray(hist[-21:], dtype=float)
+            h = h[np.isfinite(h)]
+            ref = float(np.mean(h)) if len(h) >= 7 else float(wk[j])
+            out[j] = max(0.0, ref - wk[j] - 2.0) / 10.0
+            hist.append(wk[j])
+        return out
+
+    deltas: Dict[pd.Timestamp, np.ndarray] = {}
+    for ws in week_starts:
+        ws = pd.Timestamp(ws).normalize()
+        if ws not in pos.index or (ws + pd.Timedelta(days=6)) not in pos.index:
+            continue
+        i0 = int(pos[ws])
+        if i0 < 21 or i0 + 7 > len(tavg):
+            continue
+        t_o, q_o = tavg[i0:i0 + 7], qv[i0:i0 + 7]
+        t_pr, q_pr = tavg[i0 - 28:i0], qv[i0 - 28:i0]
+        if not (np.all(np.isfinite(t_o)) and np.all(np.isfinite(q_o))):
+            continue
+        res = scen_fn(ws, t_o, q_o, t_pr, q_pr)
+        if res is None:
+            continue
+        t_s, q_s = np.asarray(res[0], dtype=float), np.asarray(res[1], dtype=float)
+        if not (np.all(np.isfinite(t_s)) and np.all(np.isfinite(q_s))):
+            continue
+        e_f = _f(t_s) - _f(t_o)
+        d = np.zeros(8, dtype=float)
+        for j_exp in range(2):
+            for k in range(3):
+                d[3 * j_exp + k] = _within_week_conv(e_f[:, j_exp], LAG_BASIS_28D[:, k])
+        d[6] = _within_week_conv(_dry(t_s, q_s) - _dry(t_o, q_o), _K_QV)
+        d[7] = _within_week_conv(_shock(t_pr, t_s) - _shock(t_pr, t_o), _K_SH)
+        deltas[ws] = d
+    return deltas
+
+
+def apply_weather_scenario(df_p: pd.DataFrame, deltas: Dict[pd.Timestamp, np.ndarray]) -> Tuple[pd.DataFrame, np.ndarray]:
+    """Return a copy of the weekly design with scenario deltas added, plus a boolean mask of scenario-valid weeks."""
+    df_s = df_p.copy()
+    wk = pd.DatetimeIndex(df_s["date"]).normalize()
+    valid = np.zeros(len(df_s), dtype=bool)
+    if not deltas:
+        return df_s, valid
+    mat = df_s[list(_SCN_COLS)].to_numpy(dtype=float).copy()
+    for i, w in enumerate(wk):
+        d = deltas.get(w)
+        if d is not None:
+            mat[i] = np.maximum(0.0, mat[i] + d)
+            valid[i] = True
+    df_s[list(_SCN_COLS)] = mat
+    return df_s, valid
+
+
+def persistence_scenario(ws, t_o, q_o, t_pr, q_pr):
+    """No weather forecast: every target day takes the mean of the 7 observed days before issue."""
+    return np.full(7, float(np.nanmean(t_pr[-7:]))), np.full(7, float(np.nanmean(q_pr[-7:])))
 
 
 def _shift_arr(x: np.ndarray, lag: int) -> np.ndarray:
@@ -752,12 +920,15 @@ def _estimate_cohort_empirical_mmt(
         t_tr = unit_tavg[uid]
         if len(t_tr) < 20:
             continue
-        t_lo, t_hi = float(np.percentile(t_tr, 50)), float(np.percentile(t_tr, 90))
-        t_grid = np.linspace(t_lo, max(t_hi, t_lo + 1.0), 41)
+        # MMT searched over the 10th - 99th percentile of the training temperature distribution (upper bound as in
+        # Gasparrini et al. 2015; the lower bound excludes degenerate cold-end minima for a cold-season model).
+        t_lo, t_hi = float(np.percentile(t_tr, 10)), float(np.percentile(t_tr, 99))
+        t_grid = np.linspace(t_lo, max(t_hi, t_lo + 1.0), 81)
         eta_g = _natural_cubic_spline_3df(t_grid, unit_knots[uid]) @ b_hat
-        mmt_val = float(t_grid[int(np.argmin(eta_g))])
+        i_min = int(np.argmin(eta_g))
+        mmt_val = float(t_grid[i_min])
         mmp_val = float(100.0 * np.mean(t_tr <= mmt_val))
-        out[uid] = (round(mmt_val, 2), round(float(np.clip(mmp_val, 50.0, 90.0)), 1))
+        out[uid] = (round(mmt_val, 2), round(float(np.clip(mmp_val, 10.0, 99.0)), 1), bool(i_min in (0, len(t_grid) - 1)))
     return out
 
 
@@ -1113,14 +1284,34 @@ def _predict_rolling_test_seasons(
     V_path_eff: np.ndarray,
     ar_alpha: float = 0.0,
     kappa_disp: float = 1.0,
+    te_end_ts: Optional[pd.Timestamp] = None,
+    scenarios: Optional[Dict[str, pd.DataFrame]] = None,
 ) -> Dict[str, Any]:
-    """Unified strict rolling-origin per-winter predictor shared across canonical, LOCO, NWP, and sensitivity layers."""
+    """Unified strict rolling-origin per-winter predictor shared across all evaluation layers.
+
+    With scenarios = {name: weekly design with target-week weather replaced}, the observed-weather prediction is
+    re-scaled by exp(eta_bio_scenario - eta_bio_observed). Baseline, pathogen term and the lagged residual state are
+    unchanged, because they depend only on training rows, surveillance and mortality reported before issue.
+    """
+    out = _predict_rolling_core(df_p, lat, te_ts, min_tr_ts, cutoff_ts, spec, beta_bio_eff, cov_bio_eff,
+                                beta_path_eff, V_path_eff, ar_alpha, kappa_disp, te_end_ts, scenarios)
+    return out
+
+
+def _predict_rolling_core(
+    df_p, lat, te_ts, min_tr_ts, cutoff_ts, spec, beta_bio_eff, cov_bio_eff, beta_path_eff, V_path_eff,
+    ar_alpha, kappa_disp, te_end_ts, scenarios,
+) -> Dict[str, Any]:
     dt = pd.DatetimeIndex(df_p["date"])
     y = df_p["deaths"].to_numpy(dtype=float)
     is_cold = _cold_season_mask(dt, lat)
     s_ids = _season_id_array(dt, lat)
     valid = ~np.isnan(y)
     te_m = (dt >= te_ts) & is_cold & valid
+    if te_end_ts is not None:
+        te_m &= (dt <= te_end_ts)
+    not_covid = ~((dt >= COVID_START) & (dt <= COVID_END))
+    scen_out = {nm: {"pred": np.zeros(len(df_p)), "sig_mod": np.ones(len(df_p)), "sig_nat": np.ones(len(df_p))} for nm in (scenarios or {})}
     n = len(df_p)
     baseline = np.zeros(n, dtype=float)
     sig_base = np.ones(n, dtype=float)
@@ -1138,12 +1329,29 @@ def _predict_rolling_test_seasons(
         if int((s_tr & valid).sum()) < 36:
             s_tr = (dt < cutoff_ts) & ((dt >= min_tr_ts) if min_tr_ts is not None else True)
         s_mask = (s_ids == s_yr) & (dt >= te_ts)
+        if te_end_ts is not None:
+            s_mask &= (dt <= te_end_ts)
         if not np.any(s_mask):
             continue
         p_s = _predict_with_spec(
             df_p, lat, s_tr, spec, beta_bio_eff, cov_bio_eff, beta_path_eff, V_path_eff,
             s_start, ar_alpha=ar_alpha, kappa_disp=kappa_disp,
         )
+        if scenarios:
+            tr_m_s = s_tr & valid & not_covid
+            if int(tr_m_s.sum()) < 28:
+                tr_m_s = s_tr & valid
+            X_o, nb_o, _ = _build_canonical_design(df_p, tr_m_s, spec)
+            eta_o = np.clip(X_o[:, :nb_o] @ beta_bio_eff, -0.5, 1.2) if (nb_o > 0 and len(beta_bio_eff) == nb_o) else np.zeros(len(df_p))
+            for nm, df_scn in scenarios.items():
+                X_s, nb_s, _ = _build_canonical_design(df_scn, tr_m_s, spec)
+                eta_s = np.clip(X_s[:, :nb_s] @ beta_bio_eff, -0.5, 1.2) if (nb_s > 0 and len(beta_bio_eff) == nb_s) else np.zeros(len(df_p))
+                ratio = np.exp(eta_s - eta_o)
+                pr_s = np.maximum(0.5, p_s["pred"] * ratio)
+                for key_sig in ("sig_mod", "sig_nat"):
+                    v_extra = np.maximum(p_s[key_sig] ** 2 - p_s["pred"], 0.0) * ratio ** 2
+                    scen_out[nm][key_sig][s_mask] = np.sqrt(np.maximum(pr_s + v_extra, pr_s + 1e-3))[s_mask]
+                scen_out[nm]["pred"][s_mask] = pr_s[s_mask]
         baseline[s_mask] = p_s["baseline"][s_mask]
         sig_base[s_mask] = p_s["sig_base"][s_mask]
         pred[s_mask] = p_s["pred"][s_mask]
@@ -1161,7 +1369,35 @@ def _predict_rolling_test_seasons(
         "exc_cold": exc_cold,
         "exc_viral": exc_viral,
         "r_mod": r_mod,
+        "te_mask": te_m,
+        "scenarios": scen_out,
     }
+
+
+def naive_climatology_forecast(
+    dt: pd.DatetimeIndex, y: np.ndarray, te_m: np.ndarray, n_years: int = 5, half_window_d: int = 10,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """External reference forecast independent of ARTIC: for each target week, the mean and empirical variance of
+    deaths in the same calendar window (+/- 10 days) over the previous n_years non-pandemic years. Returns
+    (mean, sd, available_mask). The predictive distribution is NB2 with that mean and variance."""
+    n = len(y)
+    mu = np.zeros(n)
+    sd = np.ones(n)
+    ok = np.zeros(n, dtype=bool)
+    doy = dt.dayofyear.to_numpy()
+    valid = (~np.isnan(y)) & (~((dt >= COVID_START) & (dt <= COVID_END)))
+    t_num = dt.to_numpy().astype("datetime64[D]").astype(np.int64)
+    for i in np.where(te_m)[0]:
+        lag_d = t_num[i] - t_num
+        circ = np.abs(((doy - doy[i] + 182) % 365) - 182)
+        cand = valid & (lag_d >= 365 - half_window_d) & (lag_d <= 365.25 * n_years + half_window_d) & (circ <= half_window_d)
+        if int(cand.sum()) >= 6:
+            m = float(np.mean(y[cand]))
+            v = float(np.var(y[cand], ddof=1))
+            mu[i] = max(m, 0.5)
+            sd[i] = float(np.sqrt(max(v, m + 1.0)))
+            ok[i] = True
+    return mu, sd, ok
 
 
 def _nb2_surge_prob(
@@ -1237,36 +1473,68 @@ def _evaluate_cohort_canonical(
     run_full_benchmarks: bool = True,
     lag_mort_weeks: int = 3,
     min_train_date: Optional[str] = None,
+    test_end: Optional[str] = None,
+    lag_pathogen_weeks: int = 1,
+    run_scenarios: bool = True,
 ) -> Dict[str, Any]:
-    """Full rolling-origin canonical evaluation: Nested M0..M4 hierarchy + REML BLUP + WIS + Winter Breakdown."""
+    """Rolling-origin evaluation of the nested M0..M4 hierarchy with REML BLUP pooling.
+
+    Design guarantees: (i) Stage-1/Stage-2 parameters use data before train_cutoff only; (ii) dispersion (kappa)
+    and residual-damping (AR alpha) hyperparameters are tuned on the inner window using parameters re-estimated
+    on data before inner_val_start, so the tuning window never informs the parameters it tunes; (iii) the seasonal
+    baseline is re-anchored before each test winter using mortality available at issue (lag_mort_weeks).
+    The main evaluation uses observed target-week weather (perfect prognosis); a persistence scenario, in which
+    target-week weather is unknown and set to the mean of the 7 days before issue, gives the no-forecast bound.
+    """
     cutoff_ts = pd.Timestamp(train_cutoff)
     in_va_ts = pd.Timestamp(inner_val_start)
     te_ts = pd.Timestamp(test_start)
+    te_end_ts = pd.Timestamp(test_end) if test_end else None
     min_tr_ts = pd.Timestamp(min_train_date) if min_train_date else None
+    lp = int(lag_pathogen_weeks)
 
-    spec_m1 = ModelSpec("M1", True, False, False, True, False, lag_mort_weeks, 1)
-    spec_m2 = ModelSpec("M2", True, True, False, True, False, lag_mort_weeks, 1)
-    spec_m3 = ModelSpec("M3", True, True, True, True, False, lag_mort_weeks, 1)
-    spec_m4 = ModelSpec("M4", True, True, True, True, True, lag_mort_weeks, 1)
+    spec_m1 = ModelSpec("M1", True, False, False, True, False, lag_mort_weeks, lp)
+    spec_m2 = ModelSpec("M2", True, True, False, True, False, lag_mort_weeks, lp)
+    spec_m3 = ModelSpec("M3", True, True, True, True, False, lag_mort_weeks, lp)
+    spec_m4 = ModelSpec("M4", True, True, True, True, True, lag_mort_weeks, lp)
 
-    # Stage 1: Exact NB2 MLE across all units strictly < train_cutoff
-    s1_m1, s1_m2, s1_m4 = {}, {}, {}
+    def _tr_mask(dt: pd.DatetimeIndex, upto: pd.Timestamp) -> np.ndarray:
+        m = dt < upto
+        if min_tr_ts is not None:
+            m &= dt >= min_tr_ts
+        return np.asarray(m)
+
+    def _te_mask(dt: pd.DatetimeIndex, lat: float, valid: np.ndarray) -> np.ndarray:
+        m = (dt >= te_ts) & _cold_season_mask(dt, lat) & valid
+        if te_end_ts is not None:
+            m &= dt <= te_end_ts
+        return np.asarray(m)
+
+    attrition = {"n_assembled": len(units), "excluded_lt36_training_weeks": 0, "excluded_lt8_test_cold_weeks": 0}
+
+    # Stage 1: penalized NB2 MLE (final parameters: < train_cutoff; tuning-stage parameters: < inner_val_start)
+    s1_m1, s1_m2, s1_m4, s1_in = {}, {}, {}, {}
     uids_valid, meta_rows = [], []
     b1_list, v1_list, b2_list, v2_list, b4_list, v4_list = [], [], [], [], [], []
     uids_path, meta_path, bp_list, vp_list = [], [], [], []
+    uids_in, meta_in, bi_list, vi_list = [], [], [], []
+    uids_in_p, meta_in_p, bip_list, vip_list = [], [], [], []
     for uid, u in sorted(units.items()):
         df_p = u["df"]
         dt = pd.DatetimeIndex(df_p["date"])
         y = df_p["deaths"].to_numpy(dtype=float)
-        is_cold = _cold_season_mask(dt, u["lat"])
         valid = ~np.isnan(y)
-        tr_m = (dt < cutoff_ts) & ((dt >= min_tr_ts) if min_tr_ts is not None else True)
-        te_m = (dt >= te_ts) & is_cold & valid
-        if int((tr_m & valid).sum()) < 36 or int(te_m.sum()) < 8:
+        tr_m = _tr_mask(dt, cutoff_ts)
+        te_m = _te_mask(dt, u["lat"], valid)
+        if int((tr_m & valid).sum()) < 36:
+            attrition["excluded_lt36_training_weeks"] += 1
             continue
+        if int(te_m.sum()) < 8:
+            attrition["excluded_lt8_test_cold_weeks"] += 1
+            continue
+        m_row = [u["clim"]["winter_tmean_c"], u["clim"].get("t_iqr_c", 12.0), u["clim"].get("q35_gkg", 4.0), u.get("elderly_pct", 18.0)]
         f4 = _fit_stage1_nb2_mle(df_p, u["lat"], tr_m, spec_m4)
         s1_m4[uid] = f4
-        m_row = [u["clim"]["winter_tmean_c"], u["clim"].get("t_iqr_c", 12.0), u["clim"].get("q35_gkg", 4.0), u.get("elderly_pct", 18.0)]
         uids_valid.append(uid)
         meta_rows.append(m_row)
         b4_list.append(f4["beta_bio"])
@@ -1276,6 +1544,20 @@ def _evaluate_cohort_canonical(
             meta_path.append(m_row)
             bp_list.append(f4["beta_path"])
             vp_list.append(f4["V_path"])
+        tr_in = _tr_mask(dt, in_va_ts)
+        if int((tr_in & valid).sum()) >= 36:
+            f4i = _fit_stage1_nb2_mle(df_p, u["lat"], tr_in, spec_m4)
+            if len(f4i["beta_bio"]) == len(f4["beta_bio"]):
+                s1_in[uid] = f4i
+                uids_in.append(uid)
+                meta_in.append(m_row)
+                bi_list.append(f4i["beta_bio"])
+                vi_list.append(f4i["V_bio"])
+                if f4i.get("has_path") and len(f4i["beta_path"]) == 2:
+                    uids_in_p.append(uid)
+                    meta_in_p.append(m_row)
+                    bip_list.append(f4i["beta_path"])
+                    vip_list.append(f4i["V_path"])
         if run_full_benchmarks:
             f1 = _fit_stage1_nb2_mle(df_p, u["lat"], tr_m, spec_m1)
             f2 = _fit_stage1_nb2_mle(df_p, u["lat"], tr_m, spec_m2)
@@ -1287,47 +1569,48 @@ def _evaluate_cohort_canonical(
             v2_list.append(f2["V_bio"])
 
     if not uids_valid:
-        return {"cohort": cohort_label, "n_units": 0, "summary": {}, "per_unit": {}}
+        return {"cohort": cohort_label, "n_units": 0, "summary": {}, "per_unit": {}, "attrition": attrition}
 
-    # Stage 2: Cholesky REML Multivariate Meta-Regression (mixmeta BLUP) for thermal & pathogen parameters
+    # Stage 2: Cholesky REML multivariate meta-regression for thermal and pathogen parameter vectors
     blup_m4 = fit_reml_mvmeta_blup(uids_valid, np.asarray(meta_rows), np.vstack(b4_list), v4_list)
     blup_m1 = fit_reml_mvmeta_blup(uids_valid, np.asarray(meta_rows), np.vstack(b1_list), v1_list) if run_full_benchmarks else {}
     blup_m2 = fit_reml_mvmeta_blup(uids_valid, np.asarray(meta_rows), np.vstack(b2_list), v2_list) if run_full_benchmarks else {}
     blup_path = fit_reml_mvmeta_blup(uids_path, np.asarray(meta_path), np.vstack(bp_list), vp_list, max_iter=25) if len(uids_path) >= 5 else {}
+    blup_in = fit_reml_mvmeta_blup(uids_in, np.asarray(meta_in), np.vstack(bi_list), vi_list) if len(uids_in) >= 5 else {}
+    blup_in_path = fit_reml_mvmeta_blup(uids_in_p, np.asarray(meta_in_p), np.vstack(bip_list), vip_list, max_iter=25) if len(uids_in_p) >= 5 else {}
     meta_diag = blup_m4.get("_meta_diagnostics", {})
 
-    def _get_path_params(uid_k: str) -> Tuple[np.ndarray, np.ndarray]:
-        bp_u = blup_path.get(uid_k)
+    def _bio(uid_k: str, blup: Dict[str, Any], s1: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
+        bm = blup.get(uid_k)
+        if bm is not None:
+            return bm["beta_blup"], bm["cov_blup"]
+        return s1[uid_k]["beta_bio"], s1[uid_k]["V_bio"]
+
+    def _path(uid_k: str, blup_p: Dict[str, Any], s1: Dict[str, Any]) -> Tuple[np.ndarray, np.ndarray]:
+        bp_u = blup_p.get(uid_k)
         if bp_u is not None:
             return np.clip(bp_u["beta_blup"], 0.0, 0.22), bp_u["cov_blup"]
-        return np.clip(s1_m4[uid_k]["beta_path"], 0.0, 0.22), s1_m4[uid_k]["V_path"]
+        return np.clip(s1[uid_k]["beta_path"], 0.0, 0.22), s1[uid_k]["V_path"]
 
-    # Estimate training-only Efron-Morris shrinkage rho_eb on < train_cutoff cold weeks
+    # Training-only latent-mean shrinkage for surge probabilities (bounded to [0.5, 1.0])
     tr_cov_num, tr_var_den = 0.0, 0.0
     for uid in uids_valid:
         u = units[uid]
         df_p = u["df"]
         dt = pd.DatetimeIndex(df_p["date"])
         y = df_p["deaths"].to_numpy(dtype=float)
-        tr_m = (dt < cutoff_ts) & ((dt >= min_tr_ts) if min_tr_ts is not None else True)
-        bm = blup_m4.get(uid)
-        bp_u, vp_u = _get_path_params(uid)
-        p_tr = _predict_with_spec(
-            df_p, u["lat"], tr_m, spec_m4,
-            bm["beta_blup"] if bm else s1_m4[uid]["beta_bio"],
-            bm["cov_blup"] if bm else s1_m4[uid]["V_bio"],
-            bp_u, vp_u,
-            None, ar_alpha=0.25, kappa_disp=1.0,
-        )
+        b4u, c4u = _bio(uid, blup_m4, s1_m4)
+        bpu, vpu = _path(uid, blup_path, s1_m4)
+        p_tr = _predict_with_spec(df_p, u["lat"], _tr_mask(dt, cutoff_ts), spec_m4, b4u, c4u, bpu, vpu, None, ar_alpha=0.25, kappa_disp=1.0)
         tc = p_tr["tr_cold"]
         if int(tc.sum()) >= 8:
             obs_r = np.log(np.maximum(y[tc], 0.5) / np.maximum(p_tr["baseline"][tc], 0.5))
             prd_r = np.log(np.maximum(p_tr["pred"][tc], 0.5) / np.maximum(p_tr["baseline"][tc], 0.5))
             tr_cov_num += float(np.dot(obs_r - obs_r.mean(), prd_r - prd_r.mean()))
             tr_var_den += float(np.dot(prd_r - prd_r.mean(), prd_r - prd_r.mean()))
-    rho_eb = float(np.clip(tr_cov_num / max(tr_var_den, 1e-6), 0.55, 0.85))
+    rho_eb = float(np.clip(tr_cov_num / max(tr_var_den, 1e-6), 0.5, 1.0))
 
-    # Inner chronological CV for nominal 95% NB2 dispersion calibration (kappa_disp shrunk toward 1.0) & AR alpha
+    # Leak-free inner chronological tuning of AR damping and dispersion inflation (kappa shrunk toward 1)
     unit_cv: Dict[str, Dict[str, float]] = {}
     n_inner_tot = 0
     for uid in uids_valid:
@@ -1338,27 +1621,21 @@ def _evaluate_cohort_canonical(
         is_cold = _cold_season_mask(dt, u["lat"])
         valid = ~np.isnan(y)
         in_va = (dt >= in_va_ts) & (dt < cutoff_ts) & is_cold & valid & (~((dt >= COVID_START) & (dt <= COVID_END)))
-        in_tr = (dt < in_va_ts) & ((dt >= min_tr_ts) if min_tr_ts is not None else True)
-        bm = blup_m4.get(uid)
-        bp_u, vp_u = _get_path_params(uid)
+        in_tr = _tr_mask(dt, in_va_ts)
         best_ar, kappa_opt = 0.25, 1.0
-        if int((in_tr & valid).sum()) >= 36 and int(in_va.sum()) >= 5:
+        if uid in s1_in and int((in_tr & valid).sum()) >= 36 and int(in_va.sum()) >= 5:
+            biu, ciu = _bio(uid, blup_in, s1_in)
+            bpi, vpi = _path(uid, blup_in_path, s1_in)
+            if len(bpi) != len(_path(uid, blup_path, s1_m4)[0]):
+                bpi, vpi = _path(uid, blup_path, s1_m4)
             n_inner_tot += int(in_va.sum())
             in_s = pd.Timestamp(dt[in_va][0])
-            best_c = float("inf")
-            best_p = None
+            best_c, best_p = float("inf"), None
             for ar_cand in (0.0, 0.20, 0.35):
-                p_in = _predict_with_spec(
-                    df_p, u["lat"], in_tr, spec_m4,
-                    bm["beta_blup"] if bm else s1_m4[uid]["beta_bio"],
-                    bm["cov_blup"] if bm else s1_m4[uid]["V_bio"],
-                    bp_u, vp_u,
-                    in_s, ar_alpha=ar_cand, kappa_disp=1.0,
-                )
+                p_in = _predict_with_spec(df_p, u["lat"], in_tr, spec_m4, biu, ciu, bpi, vpi, in_s, ar_alpha=ar_cand, kappa_disp=1.0)
                 c_v = float(np.mean(crps_nb2(y[in_va], p_in["pred"][in_va], p_in["sig_mod"][in_va])))
                 if c_v < best_c:
                     best_c, best_ar, best_p = c_v, ar_cand, p_in
-            # Exact discrete NB2 nominal 95% calibration search shrunk smoothly toward 1.0
             if best_p is not None:
                 best_k, best_gap = 1.0, 99.0
                 for k_cand in (0.76, 0.85, 0.93, 1.00, 1.07, 1.15):
@@ -1373,22 +1650,15 @@ def _evaluate_cohort_canonical(
 
     gbdt_pooled = _fit_pooled_poisson_gbdt(units, train_cutoff, spec_m4) if run_full_benchmarks else None
 
-    # Blind 3-Winter Rolling-Origin Holdout Evaluation
     per_unit: Dict[str, Dict[str, Any]] = {}
     fitted_models: Dict[str, Dict[str, Any]] = {}
     rep_examples: Dict[str, Dict[str, Any]] = {}
-
     model_keys = ["M0", "M1", "M2", "M3", "M4", "Causal_AR", "GBR_Local", "GBDT_Pooled"] if run_full_benchmarks else ["M0", "M4"]
     wis_acc: Dict[str, Dict[str, List[float]]] = {mk: {"wis": [], "disp": [], "under": [], "over": [], "crpss": []} for mk in model_keys}
-    winter_crpss: Dict[str, List[float]] = {}
-    winter_rwiss: Dict[str, List[float]] = {}
-    winter_cov95: Dict[str, List[float]] = {}
-    winter_n_wks: Dict[str, int] = {}
-
+    winter_acc: Dict[str, Dict[str, List[Any]]] = {}
     all_y_15, all_p_15, all_y_z2, all_p_z2, all_pit = [], [], [], [], []
-    weekly_crps_m4: Dict[str, List[float]] = {}
-    weekly_crps_m1: Dict[str, List[float]] = {}
-    weekly_crps_gbdt: Dict[str, List[float]] = {}
+    weekly_crps: Dict[str, Dict[str, List[float]]] = {"M4": {}, "M1": {}, "GBDT": {}, "PERS": {}}
+    clusters_u: List[str] = []
 
     n_train_tot, n_test_tot = 0, 0
     for uid in uids_valid:
@@ -1396,47 +1666,47 @@ def _evaluate_cohort_canonical(
         df_p = u["df"]
         dt = pd.DatetimeIndex(df_p["date"])
         y = df_p["deaths"].to_numpy(dtype=float)
-        is_cold = _cold_season_mask(dt, u["lat"])
         s_ids = _season_id_array(dt, u["lat"])
         valid = ~np.isnan(y)
-        tr0 = (dt < cutoff_ts) & valid & (~((dt >= COVID_START) & (dt <= COVID_END))) & ((dt >= min_tr_ts) if min_tr_ts is not None else True)
-        te_m = (dt >= te_ts) & is_cold & valid
+        tr0 = _tr_mask(dt, cutoff_ts) & valid & (~((dt >= COVID_START) & (dt <= COVID_END)))
+        te_m = _te_mask(dt, u["lat"], valid)
         n_train_tot += int(tr0.sum())
         n_test_tot += int(te_m.sum())
+        clusters_u.append(spatial_cluster_id(uid, u.get("country", uid)))
 
-        ar_u = unit_cv[uid]["ar_alpha"]
-        kap_u = unit_cv[uid]["kappa"]
-        bm1 = blup_m1.get(uid) if run_full_benchmarks else None
-        bm2 = blup_m2.get(uid) if run_full_benchmarks else None
-        bm4 = blup_m4.get(uid)
-        b1_blup = bm1["beta_blup"] if bm1 else (s1_m1[uid]["beta_bio"] if uid in s1_m1 else np.zeros(0))
-        c1_blup = bm1["cov_blup"] if bm1 else (s1_m1[uid]["V_bio"] if uid in s1_m1 else np.zeros((0, 0)))
-        b2_blup = bm2["beta_blup"] if bm2 else (s1_m2[uid]["beta_bio"] if uid in s1_m2 else np.zeros(0))
-        c2_blup = bm2["cov_blup"] if bm2 else (s1_m2[uid]["V_bio"] if uid in s1_m2 else np.zeros((0, 0)))
-        b4_blup = bm4["beta_blup"] if bm4 else s1_m4[uid]["beta_bio"]
-        c4_blup = bm4["cov_blup"] if bm4 else s1_m4[uid]["V_bio"]
-        bp_eff, vp_eff = _get_path_params(uid)
+        ar_u, kap_u = unit_cv[uid]["ar_alpha"], unit_cv[uid]["kappa"]
+        b4_blup, c4_blup = _bio(uid, blup_m4, s1_m4)
+        bp_eff, vp_eff = _path(uid, blup_path, s1_m4)
+
+        scen_in: Dict[str, pd.DataFrame] = {}
+        pers_valid = np.zeros(len(df_p), dtype=bool)
+        if run_scenarios and u.get("daily") is not None:
+            wks = list(pd.DatetimeIndex(df_p.loc[te_m, "date"]).normalize())
+            d_pers = weekly_weather_scenario_deltas(u["daily"], u["clim"], wks, persistence_scenario)
+            df_pers, pers_valid = apply_weather_scenario(df_p, d_pers)
+            if pers_valid.any():
+                scen_in["persistence"] = df_pers
 
         n = len(df_p)
         preds = {mk: np.zeros(n, dtype=float) for mk in model_keys}
         sigs = {mk: np.ones(n, dtype=float) for mk in model_keys}
-        te_seasons = sorted(set(int(s) for s in s_ids[te_m]))
-
-        p4_roll = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m4, b4_blup, c4_blup, bp_eff, vp_eff, ar_alpha=ar_u, kappa_disp=kap_u)
-        p_unp_roll = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m4, s1_m4[uid]["beta_bio"], s1_m4[uid]["V_bio"], s1_m4[uid]["beta_path"], s1_m4[uid]["V_path"], ar_alpha=ar_u, kappa_disp=kap_u)
-        last_m4 = p4_roll
-
+        p4_roll = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m4, b4_blup, c4_blup, bp_eff, vp_eff,
+                                                ar_alpha=ar_u, kappa_disp=kap_u, te_end_ts=te_end_ts, scenarios=scen_in or None)
+        p_unp_roll = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m4, s1_m4[uid]["beta_bio"], s1_m4[uid]["V_bio"],
+                                                   np.clip(s1_m4[uid]["beta_path"], 0.0, 0.22), s1_m4[uid]["V_path"], ar_alpha=ar_u, kappa_disp=kap_u, te_end_ts=te_end_ts)
         preds["M0"], sigs["M0"] = p4_roll["baseline"], p4_roll["sig_base"]
         preds["M4"], sigs["M4"] = p4_roll["pred"], p4_roll["sig_mod"]
-        pred_unpooled, sig_unpooled = p_unp_roll["pred"], p_unp_roll["sig_mod"]
         sig_nat_m4 = p4_roll["sig_nat"]
         exc_c_out, exc_v_out = p4_roll["exc_cold"], p4_roll["exc_viral"]
 
         if run_full_benchmarks:
-            p1_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m1, b1_blup, c1_blup, np.zeros(0), np.zeros((0, 0)), ar_alpha=0.0, kappa_disp=kap_u)
-            p2_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m2, b2_blup, c2_blup, np.zeros(0), np.zeros((0, 0)), ar_alpha=0.0, kappa_disp=kap_u)
-            p3_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m3, b4_blup, c4_blup, bp_eff, vp_eff, ar_alpha=0.0, kappa_disp=kap_u)
-            p_ar_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, ModelSpec("AR", False, False, False, False, True, lag_mort_weeks, 1), np.zeros(0), np.zeros((0, 0)), np.zeros(0), np.zeros((0, 0)), ar_alpha=0.35, kappa_disp=1.0)
+            b1_blup, c1_blup = _bio(uid, blup_m1, s1_m1)
+            b2_blup, c2_blup = _bio(uid, blup_m2, s1_m2)
+            p1_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m1, b1_blup, c1_blup, np.zeros(0), np.zeros((0, 0)), ar_alpha=0.0, kappa_disp=kap_u, te_end_ts=te_end_ts)
+            p2_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m2, b2_blup, c2_blup, np.zeros(0), np.zeros((0, 0)), ar_alpha=0.0, kappa_disp=kap_u, te_end_ts=te_end_ts)
+            p3_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, spec_m3, b4_blup, c4_blup, bp_eff, vp_eff, ar_alpha=0.0, kappa_disp=kap_u, te_end_ts=te_end_ts)
+            p_ar_r = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, min_tr_ts, cutoff_ts, ModelSpec("AR", False, False, False, False, True, lag_mort_weeks, lp),
+                                                   np.zeros(0), np.zeros((0, 0)), np.zeros(0), np.zeros((0, 0)), ar_alpha=0.35, kappa_disp=1.0, te_end_ts=te_end_ts)
             preds["M1"], sigs["M1"] = p1_r["pred"], p1_r["sig_mod"]
             preds["M2"], sigs["M2"] = p2_r["pred"], p2_r["sig_mod"]
             preds["M3"], sigs["M3"] = p3_r["pred"], p3_r["sig_mod"]
@@ -1446,7 +1716,6 @@ def _evaluate_cohort_canonical(
         b_te, sb_te = preds["M0"][te_m], sigs["M0"][te_m]
         p4_te, s4_te = preds["M4"][te_m], sigs["M4"][te_m]
 
-        # ML external benchmarks (GBR-Local & GBDT-Pooled) trained strictly < train_cutoff
         if run_full_benchmarks:
             X_ml, _, _ = _build_canonical_design(df_p, tr0, spec_m4)
             doy_a = dt.dayofyear.to_numpy(dtype=float)
@@ -1462,7 +1731,6 @@ def _evaluate_cohort_canonical(
             r_gbr = _estimate_nb2_size_r(y[tr0], base_tr[tr0] * np.exp(np.clip(gbr.predict(X_loc[tr0]), -0.8, 1.4)))
             preds["GBR_Local"][te_m] = p_gbr_te
             sigs["GBR_Local"][te_m] = np.sqrt(np.maximum(p_gbr_te + (p_gbr_te ** 2) / r_gbr, p_gbr_te + 1e-3))
-
             if gbdt_pooled is not None:
                 X_pad = np.hstack([X_ml, np.zeros((len(X_ml), max(0, 10 - X_ml.shape[1])))])[:, :10]
                 X_pool = np.column_stack([
@@ -1475,19 +1743,15 @@ def _evaluate_cohort_canonical(
                 preds["GBDT_Pooled"][te_m] = p_gp_te
                 sigs["GBDT_Pooled"][te_m] = np.sqrt(np.maximum(p_gp_te + (p_gp_te ** 2) / r_gp, p_gp_te + 1e-3))
 
-        # Exact Discrete NB2 CRPS & WIS decomposition for all models
         crps_b_vec = crps_nb2(y_te, b_te, sb_te)
         crps_m4_vec = crps_nb2(y_te, p4_te, s4_te)
         crpss_m4 = float(100.0 * (1.0 - float(np.mean(crps_m4_vec)) / max(float(np.mean(crps_b_vec)), 1e-9)))
-        crpss_unp = crpss_score(y_te, pred_unpooled[te_m], sig_unpooled[te_m], b_te, sb_te)
+        crpss_unp = crpss_score(y_te, p_unp_roll["pred"][te_m], p_unp_roll["sig_mod"][te_m], b_te, sb_te)
         ls_skill = nb2_log_score_skill(y_te, p4_te, s4_te, b_te, sb_te)
-
-        # Normalize WIS by unit baseline mean deaths so cross-region stacked WIS bars are scale-free (% of baseline)
         b_scale = max(float(np.mean(b_te)), 1.0)
         wis_b = wis_nb2_decomposition(y_te, b_te, sb_te)
         wis_m4 = wis_nb2_decomposition(y_te, p4_te, s4_te)
         rwiss_m4 = float(100.0 * (1.0 - float(np.mean(wis_m4["wis"])) / max(float(np.mean(wis_b["wis"])), 1e-9)))
-
         for mk in model_keys:
             pm, sm = preds[mk][te_m], sigs[mk][te_m]
             wd = wis_nb2_decomposition(y_te, pm, sm)
@@ -1497,39 +1761,56 @@ def _evaluate_cohort_canonical(
             wis_acc[mk]["over"].append(100.0 * float(np.mean(wd["overprediction"])) / b_scale)
             wis_acc[mk]["crpss"].append(crpss_score(y_te, pm, sm, b_te, sb_te))
 
+        # Persistence (no weather forecast) on the same weeks as the observed-weather prediction
+        crpss_pers, crpss_obs_pw = np.nan, np.nan
+        if "persistence" in p4_roll["scenarios"]:
+            pw = te_m & pers_valid
+            if int(pw.sum()) >= 8:
+                sp = p4_roll["scenarios"]["persistence"]
+                crpss_pers = crpss_score(y[pw], sp["pred"][pw], sp["sig_mod"][pw], preds["M0"][pw], sigs["M0"][pw])
+                crpss_obs_pw = crpss_score(y[pw], preds["M4"][pw], sigs["M4"][pw], preds["M0"][pw], sigs["M0"][pw])
+                for tk_i, cvp, cb_i in zip(df_p.loc[pw, "time_key"].astype(str), crps_nb2(y[pw], sp["pred"][pw], sp["sig_mod"][pw]), preds["M0"][pw]):
+                    weekly_crps["PERS"].setdefault(tk_i, []).append(float(cvp) / max(float(cb_i), 1.0))
+
+        # External naive climatology reference (independent of ARTIC and of M0)
+        mu_n, sd_n, ok_n = naive_climatology_forecast(dt, y, te_m)
+        mc = te_m & ok_n
+        crpss_m0_naive = crpss_score(y[mc], preds["M0"][mc], sigs["M0"][mc], mu_n[mc], sd_n[mc]) if int(mc.sum()) >= 8 else np.nan
+        crpss_m4_naive = crpss_score(y[mc], preds["M4"][mc], sigs["M4"][mc], mu_n[mc], sd_n[mc]) if int(mc.sum()) >= 8 else np.nan
+
         tks_te = df_p.loc[te_m, "time_key"].astype(str).tolist()
         for tk_i, cv4 in zip(tks_te, crps_m4_vec / np.maximum(b_te, 1.0)):
-            weekly_crps_m4.setdefault(tk_i, []).append(float(cv4))
+            weekly_crps["M4"].setdefault(tk_i, []).append(float(cv4))
         if run_full_benchmarks:
             cv1_v = crps_nb2(y_te, preds["M1"][te_m], sigs["M1"][te_m])
             cvg_v = crps_nb2(y_te, preds["GBDT_Pooled"][te_m], sigs["GBDT_Pooled"][te_m])
             for tk_i, c1, cg in zip(tks_te, cv1_v / np.maximum(b_te, 1.0), cvg_v / np.maximum(b_te, 1.0)):
-                weekly_crps_m1.setdefault(tk_i, []).append(float(c1))
-                weekly_crps_gbdt.setdefault(tk_i, []).append(float(cg))
+                weekly_crps["M1"].setdefault(tk_i, []).append(float(c1))
+                weekly_crps["GBDT"].setdefault(tk_i, []).append(float(cg))
 
-        # Nominal 50% & 95% coverage and randomized discrete PIT
         lo50, hi50, lo95, hi95, pit_te = nb2_intervals_and_pit(y_te, p4_te, s4_te, seed=42 + len(per_unit))
         cov50 = 100.0 * float(np.mean((y_te >= lo50) & (y_te <= hi50)))
         cov95 = 100.0 * float(np.mean((y_te >= lo95) & (y_te <= hi95)))
+        l50b, h50b, l95b, h95b, _ = nb2_intervals_and_pit(y_te, b_te, sb_te, seed=7 + len(per_unit))
+        cov50_m0 = 100.0 * float(np.mean((y_te >= l50b) & (y_te <= h50b)))
+        cov95_m0 = 100.0 * float(np.mean((y_te >= l95b) & (y_te <= h95b)))
 
-        # Winter-by-winter breakdown (2023/24, 2024/25, 2025/26)
-        for s_yr in te_seasons:
-            if s_yr not in (2024, 2025, 2026):
-                continue
+        for s_yr in sorted(set(int(s) for s in s_ids[te_m])):
             sm = te_m & (s_ids == s_yr)
             if int(sm.sum()) < 4:
                 continue
-            slbl = _season_label_from_id(s_yr)
+            slbl = _season_label_from_id(s_yr) if u["lat"] >= 15.0 else f"{s_yr} (SH/tropical)"
             ys, bs, sbs, ps, sps = y[sm], preds["M0"][sm], sigs["M0"][sm], preds["M4"][sm], sigs["M4"][sm]
-            winter_crpss.setdefault(slbl, []).append(crpss_score(ys, ps, sps, bs, sbs))
+            acc = winter_acc.setdefault(slbl, {"crpss": [], "rwiss": [], "cov95": [], "cl": [], "n_wk": [0]})
+            acc["crpss"].append(crpss_score(ys, ps, sps, bs, sbs))
             w_bs = wis_nb2_decomposition(ys, bs, sbs)["wis"]
             w_ps = wis_nb2_decomposition(ys, ps, sps)["wis"]
-            winter_rwiss.setdefault(slbl, []).append(float(100.0 * (1.0 - float(np.mean(w_ps)) / max(float(np.mean(w_bs)), 1e-9))))
+            acc["rwiss"].append(float(100.0 * (1.0 - float(np.mean(w_ps)) / max(float(np.mean(w_bs)), 1e-9))))
             _, _, l9s, h9s, _ = nb2_intervals_and_pit(ys, ps, sps, seed=s_yr)
-            winter_cov95.setdefault(slbl, []).append(100.0 * float(np.mean((ys >= l9s) & (ys <= h9s))))
-            winter_n_wks[slbl] = winter_n_wks.get(slbl, 0) + int(sm.sum())
+            acc["cov95"].append(100.0 * float(np.mean((ys >= l9s) & (ys <= h9s))))
+            acc["cl"].append(clusters_u[-1])
+            acc["n_wk"][0] += int(sm.sum())
 
-        # Operational surge detection (>= +15% excess AND EuroMOMO z >= 2.0)
         yb_15 = ((y_te - b_te) / np.maximum(b_te, 1.0) >= 0.15).astype(int)
         pr_15 = _nb2_surge_prob(b_te, sb_te, p4_te, sig_nat_m4[te_m], rho_eb, mode="rel15")
         yb_z2 = (y_te >= (b_te + 2.0 * sb_te)).astype(int)
@@ -1542,145 +1823,129 @@ def _evaluate_cohort_canonical(
 
         rmse_b = float(np.sqrt(np.mean((y_te - b_te) ** 2)))
         rmse_p = float(np.sqrt(np.mean((y_te - p4_te) ** 2)))
-        rmse_skill = 100.0 * (rmse_b - rmse_p) / max(rmse_b, 1e-6)
         af_cold = 100.0 * float(np.sum(np.maximum(0.0, exc_c_out[te_m]))) / max(float(np.sum(y_te)), 1.0)
+        bm4 = blup_m4.get(uid)
 
         fitted_models[uid] = {
-            "beta_blup": b4_blup,
-            "cov_blup": c4_blup,
-            "beta_path": bp_eff,
-            "V_path": vp_eff,
-            "ar_alpha": ar_u,
-            "kappa": kap_u,
-            "rho_eb": rho_eb,
-            "r_mod": float(last_m4["r_mod"]) if last_m4 else 100.0,
-            "mean_winter_base": float(np.mean(b_te)),
-            "clim": u["clim"],
-            "lat": u["lat"],
-            "elev_m": u.get("elev_m", 50.0),
+            "beta_blup": b4_blup, "cov_blup": c4_blup, "beta_path": bp_eff, "V_path": vp_eff,
+            "ar_alpha": ar_u, "kappa": kap_u, "rho_eb": rho_eb, "r_mod": float(p4_roll["r_mod"]),
+            "mean_winter_base": float(np.mean(b_te)), "clim": u["clim"], "lat": u["lat"], "elev_m": u.get("elev_m", 50.0),
         }
-
         per_unit[uid] = {
-            "id": uid,
-            "name": u["name"],
-            "country": u.get("country", uid),
-            "lat": u["lat"],
-            "lon": u["lon"],
-            "top_cities": u.get("top_cities", []),
-            "zone": u["clim"]["zone"],
-            "mmt_c": u["clim"]["mmt_c"],
-            "mmp_pct": u["clim"].get("mmp_pct", 70.0),
-            "winter_tmean_c": u["clim"]["winter_tmean_c"],
-            "q35_gkg": u["clim"].get("q35_gkg", 4.0),
-            "elderly_pct": u.get("elderly_pct", 18.0),
-            "mean_period_deaths": round(float(np.nanmean(y[tr0])), 1),
-            "train_start_year": int(dt[tr0].min().year),
-            "n_train_weeks": int(tr0.sum()),
-            "n_test_weeks": int(te_m.sum()),
+            "id": uid, "name": u["name"], "country": u.get("country", uid), "cluster": clusters_u[-1],
+            "lat": u["lat"], "lon": u["lon"], "top_cities": u.get("top_cities", []), "zone": u["clim"]["zone"],
+            "mmt_c": u["clim"]["mmt_c"], "mmp_pct": u["clim"].get("mmp_pct", 70.0), "mmt_at_search_bound": bool(u["clim"].get("mmt_at_bound", False)),
+            "cold_scale_c": u["clim"].get("cold_scale_c", 10.0), "winter_tmean_c": u["clim"]["winter_tmean_c"],
+            "q35_gkg": u["clim"].get("q35_gkg", 4.0), "elderly_pct": u.get("elderly_pct", 18.0),
+            "mean_period_deaths": round(float(np.nanmean(y[tr0])), 1), "train_start_year": int(dt[tr0].min().year),
+            "n_train_weeks": int(tr0.sum()), "n_test_weeks": int(te_m.sum()),
             "latest_week": str(df_p.loc[valid, "time_key"].max()),
-            "crpss_pct": round(crpss_m4, 2),
-            "crpss_unpooled_pct": round(crpss_unp, 2),
-            "blup_gain_pp": round(crpss_m4 - crpss_unp, 2),
-            "rwiss_pct": round(rwiss_m4, 2),
-            "nb2_log_score_skill": round(ls_skill, 4),
-            "rmse_skill_pct": round(rmse_skill, 2),
-            "cov50_pct": round(cov50, 1),
-            "cov95_pct": round(cov95, 1),
-            "cold_af_pct": round(af_cold, 2),
-            "blup_shrink_frac": bm4["shrink_frac"] if bm4 else 0.0,
+            "crpss_pct": round(crpss_m4, 2), "crpss_unpooled_pct": round(crpss_unp, 2), "blup_gain_pp": round(crpss_m4 - crpss_unp, 2),
+            "rwiss_pct": round(rwiss_m4, 2), "nb2_log_score_skill": round(ls_skill, 4),
+            "rmse_skill_pct": round(100.0 * (rmse_b - rmse_p) / max(rmse_b, 1e-6), 2),
+            "cov50_pct": round(cov50, 1), "cov95_pct": round(cov95, 1),
+            "cov50_m0_pct": round(cov50_m0, 1), "cov95_m0_pct": round(cov95_m0, 1),
+            "crpss_persistence_pct": None if not np.isfinite(crpss_pers) else round(float(crpss_pers), 2),
+            "crpss_observed_on_persistence_weeks_pct": None if not np.isfinite(crpss_obs_pw) else round(float(crpss_obs_pw), 2),
+            "crpss_m0_vs_naive_pct": None if not np.isfinite(crpss_m0_naive) else round(float(crpss_m0_naive), 2),
+            "crpss_m4_vs_naive_pct": None if not np.isfinite(crpss_m4_naive) else round(float(crpss_m4_naive), 2),
+            "cold_af_pct": round(af_cold, 2), "blup_shrink_frac": bm4["shrink_frac"] if bm4 else 0.0,
+            "ar_alpha": ar_u, "kappa": round(kap_u, 3),
         }
 
-        if uid in ("US-NY", "US-CA", "CA-ON", "CA-QC", "ES30", "SE11", "AUS", "CHL", "DEU"):
-            sub_m = (dt >= te_ts) & valid
+        if uid in ("US-NY", "US-CA", "CA-ON", "CA-QC", "ES30", "SE11", "AUS", "CHL", "DEU", "FRA", "ITA"):
+            sub_m = te_m.copy()
             if int(sub_m.sum()) >= 16:
                 l50_v, h50_v, l95_v, h95_v, _ = nb2_intervals_and_pit(y[sub_m], preds["M4"][sub_m], sigs["M4"][sub_m], seed=99)
-                rep_examples[uid] = {
+                ex_d = {
                     "name": u["name"], "zone": u["clim"]["zone"], "test_start": test_start,
                     "dates": [str(d.date()) for d in dt[sub_m]],
                     "obs": [round(float(v), 1) for v in y[sub_m]],
                     "base": [round(float(v), 1) for v in preds["M0"][sub_m]],
                     "pred": [round(float(v), 1) for v in preds["M4"][sub_m]],
-                    "lo50": [round(float(max(0.0, v)), 1) for v in l50_v],
-                    "hi50": [round(float(v), 1) for v in h50_v],
-                    "lo95": [round(float(max(0.0, v)), 1) for v in l95_v],
-                    "hi95": [round(float(v), 1) for v in h95_v],
+                    "lo50": [round(float(max(0.0, v)), 1) for v in l50_v], "hi50": [round(float(v), 1) for v in h50_v],
+                    "lo95": [round(float(max(0.0, v)), 1) for v in l95_v], "hi95": [round(float(v), 1) for v in h95_v],
                     "exc_cold": [round(float(v), 1) for v in exc_c_out[sub_m]],
                     "exc_viral": [round(float(v), 1) for v in exc_v_out[sub_m]],
                 }
+                if "persistence" in p4_roll["scenarios"]:
+                    ex_d["pred_persistence"] = [round(float(v), 1) for v in p4_roll["scenarios"]["persistence"]["pred"][sub_m]]
+                rep_examples[uid] = ex_d
 
     vals = list(per_unit.values())
+    cl_arr = [v["cluster"] for v in vals]
     crpss_arr = np.array([v["crpss_pct"] for v in vals])
     unp_arr = np.array([v["crpss_unpooled_pct"] for v in vals])
     rwiss_arr = np.array([v["rwiss_pct"] for v in vals])
-    rmse_arr = np.array([v["rmse_skill_pct"] for v in vals])
-    cov50_arr = np.array([v["cov50_pct"] for v in vals])
-    cov95_arr = np.array([v["cov95_pct"] for v in vals])
-    af_arr = np.array([v["cold_af_pct"] for v in vals])
-    ls_arr = np.array([v["nb2_log_score_skill"] for v in vals])
 
-    boot_crpss = _bootstrap_paired_ci_p(crpss_arr, 10000, 42)
-    boot_rwiss = _bootstrap_paired_ci_p(rwiss_arr, 10000, 43)
+    def _arr(key: str) -> np.ndarray:
+        return np.array([np.nan if v.get(key) is None else float(v[key]) for v in vals], dtype=float)
 
     yb15_all, pr15_all = np.concatenate(all_y_15), np.concatenate(all_p_15)
     ybz2_all, prz2_all = np.concatenate(all_y_z2), np.concatenate(all_p_z2)
     pit_all = np.concatenate(all_pit)
-
     bs15, bss15 = brier_skill_score(yb15_all, pr15_all)
     bsz2, bssz2 = brier_skill_score(ybz2_all, prz2_all)
     auc15 = float(roc_auc_score(yb15_all, pr15_all)) if yb15_all.sum() >= 5 else None
     pr15 = float(average_precision_score(yb15_all, pr15_all)) if yb15_all.sum() >= 5 else None
     aucz2 = float(roc_auc_score(ybz2_all, prz2_all)) if ybz2_all.sum() >= 5 else None
     prz2 = float(average_precision_score(ybz2_all, prz2_all)) if ybz2_all.sum() >= 5 else None
-
-    # Operational Hit Rate (Sensitivity) vs False-Alarm Ratio (1 - Precision) across thresholds
     op_alerts = []
     for thr in (0.15, 0.25, 0.35, 0.50):
-        pred_pos = pr15_all >= thr
-        tp = int(np.sum(pred_pos & (yb15_all == 1)))
-        fp = int(np.sum(pred_pos & (yb15_all == 0)))
-        fn = int(np.sum((~pred_pos) & (yb15_all == 1)))
-        hr = tp / max(tp + fn, 1)
-        far = fp / max(tp + fp, 1)
-        op_alerts.append({"threshold": thr, "hit_rate": round(hr, 3), "false_alarm_ratio": round(far, 3), "n_alerts": tp + fp})
+        pp = pr15_all >= thr
+        tp = int(np.sum(pp & (yb15_all == 1)))
+        fp = int(np.sum(pp & (yb15_all == 0)))
+        fn = int(np.sum((~pp) & (yb15_all == 1)))
+        op_alerts.append({"threshold": thr, "hit_rate": round(tp / max(tp + fn, 1), 3), "false_alarm_ratio": round(fp / max(tp + fp, 1), 3), "n_alerts": tp + fp})
 
-    # Nested hierarchy & competing models summary (WIS decomposition + CRPSS + pairwise tests)
+    boot_crpss = cluster_bootstrap_mean(crpss_arr, cl_arr, 5000, 42)
+    boot_rwiss = cluster_bootstrap_mean(rwiss_arr, cl_arr, 5000, 43)
+    boot_blup = cluster_bootstrap_mean(crpss_arr - unp_arr, cl_arr, 5000, 44)
+    boot_pers = cluster_bootstrap_mean(_arr("crpss_persistence_pct"), cl_arr, 5000, 45)
+    boot_obs_pw = cluster_bootstrap_mean(_arr("crpss_observed_on_persistence_weeks_pct"), cl_arr, 5000, 46)
+    boot_wx = cluster_bootstrap_mean(_arr("crpss_observed_on_persistence_weeks_pct") - _arr("crpss_persistence_pct"), cl_arr, 5000, 47)
+    boot_m0n = cluster_bootstrap_mean(_arr("crpss_m0_vs_naive_pct"), cl_arr, 5000, 48)
+    boot_m4n = cluster_bootstrap_mean(_arr("crpss_m4_vs_naive_pct"), cl_arr, 5000, 49)
+
     nested_summary: Dict[str, Any] = {}
     for mk in model_keys:
-        c_mk = np.asarray(wis_acc[mk]["crpss"], dtype=float)
-        b_mk = _bootstrap_paired_ci_p(c_mk, 10000, 50)
+        b_mk = cluster_bootstrap_mean(np.asarray(wis_acc[mk]["crpss"], dtype=float), cl_arr, 5000, 50)
         nested_summary[mk] = {
-            "mean_crpss_pct": b_mk["mean"],
-            "crpss_boot_ci95": b_mk["ci95"],
+            "mean_crpss_pct": b_mk["mean"], "crpss_cluster_ci95": b_mk["ci95"],
             "mean_wis_pct_base": round(float(np.mean(wis_acc[mk]["wis"])), 3),
             "wis_dispersion": round(float(np.mean(wis_acc[mk]["disp"])), 3),
             "wis_underprediction": round(float(np.mean(wis_acc[mk]["under"])), 3),
             "wis_overprediction": round(float(np.mean(wis_acc[mk]["over"])), 3),
         }
 
+    def _dm(a_key: str, b_key: str) -> Tuple[float, float]:
+        cw = sorted(set(weekly_crps[a_key]) & set(weekly_crps[b_key]))
+        if len(cw) < 10:
+            return 0.0, 1.0
+        return _diebold_mariano_hac_p([np.mean(weekly_crps[a_key][w]) for w in cw], [np.mean(weekly_crps[b_key][w]) for w in cw])
+
     pairwise_tests: Dict[str, Any] = {}
     if run_full_benchmarks:
-        d_m1 = _bootstrap_paired_ci_p(crpss_arr - np.asarray(wis_acc["M1"]["crpss"]), 10000, 61)
-        cw1 = sorted(set(weekly_crps_m4) & set(weekly_crps_m1))
-        z1, p1 = _diebold_mariano_hac_p([np.mean(weekly_crps_m4[w]) for w in cw1], [np.mean(weekly_crps_m1[w]) for w in cw1]) if len(cw1) >= 10 else (0.0, 1.0)
-        pairwise_tests["M4_vs_M1_pure_temp"] = {**d_m1, "dmw_hac_z": z1, "dmw_hac_p": p1}
-
-        d_gp = _bootstrap_paired_ci_p(crpss_arr - np.asarray(wis_acc["GBDT_Pooled"]["crpss"]), 10000, 62)
-        cwg = sorted(set(weekly_crps_m4) & set(weekly_crps_gbdt))
-        zg, pg = _diebold_mariano_hac_p([np.mean(weekly_crps_m4[w]) for w in cwg], [np.mean(weekly_crps_gbdt[w]) for w in cwg]) if len(cwg) >= 10 else (0.0, 1.0)
-        pairwise_tests["M4_vs_GBDT_Pooled"] = {**d_gp, "dmw_hac_z": zg, "dmw_hac_p": pg}
+        z1, p1 = _dm("M4", "M1")
+        pairwise_tests["M4_vs_M1_pure_temp"] = {**cluster_bootstrap_mean(crpss_arr - np.asarray(wis_acc["M1"]["crpss"]), cl_arr, 5000, 61), "dm_hac_z": z1, "dm_hac_p": p1}
+        zg, pg = _dm("M4", "GBDT")
+        pairwise_tests["M4_vs_GBDT_Pooled"] = {**cluster_bootstrap_mean(crpss_arr - np.asarray(wis_acc["GBDT_Pooled"]["crpss"]), cl_arr, 5000, 62), "dm_hac_z": zg, "dm_hac_p": pg}
+        pairwise_tests["M3_vs_M1"] = cluster_bootstrap_mean(np.asarray(wis_acc["M3"]["crpss"]) - np.asarray(wis_acc["M1"]["crpss"]), cl_arr, 5000, 63)
+        pairwise_tests["M4_vs_M3_mortality_feedback"] = cluster_bootstrap_mean(crpss_arr - np.asarray(wis_acc["M3"]["crpss"]), cl_arr, 5000, 64)
+    zp, pp_ = _dm("M4", "PERS")
+    pairwise_tests["observed_weather_vs_persistence"] = {**boot_wx, "dm_hac_z": zp, "dm_hac_p": pp_}
 
     by_winter: Dict[str, Any] = {}
-    for slbl in ("2023/24", "2024/25", "2025/26"):
-        if slbl in winter_crpss and len(winter_crpss[slbl]) >= 3:
-            bw = _bootstrap_paired_ci_p(np.asarray(winter_crpss[slbl]), 5000, 71)
-            by_winter[slbl] = {
-                "n_units": len(winter_crpss[slbl]),
-                "n_unit_weeks": winter_n_wks.get(slbl, 0),
-                "mean_crpss_pct": bw["mean"],
-                "crpss_boot_ci95": bw["ci95"],
-                "mean_rwiss_pct": round(float(np.mean(winter_rwiss[slbl])), 2),
-                "mean_cov95_pct": round(float(np.mean(winter_cov95[slbl])), 1),
-            }
+    for slbl in sorted(winter_acc):
+        acc = winter_acc[slbl]
+        if len(acc["crpss"]) < 3:
+            continue
+        bw = cluster_bootstrap_mean(np.asarray(acc["crpss"]), acc["cl"], 3000, 71)
+        by_winter[slbl] = {
+            "n_units": len(acc["crpss"]), "n_unit_weeks": acc["n_wk"][0],
+            "mean_crpss_pct": bw["mean"], "crpss_cluster_ci95": bw["ci95"],
+            "mean_rwiss_pct": round(float(np.mean(acc["rwiss"])), 2), "mean_cov95_pct": round(float(np.mean(acc["cov95"])), 1),
+        }
 
     by_zone: Dict[str, Any] = {}
     for z in sorted({v["zone"] for v in vals}):
@@ -1692,48 +1957,54 @@ def _evaluate_cohort_canonical(
             "median_crpss_pct": round(float(np.median([x["crpss_pct"] for x in zv])), 2),
             "mean_mmt_c": round(float(np.mean([x["mmt_c"] for x in zv])), 1),
             "mean_mmp_pct": round(float(np.mean([x["mmp_pct"] for x in zv])), 1),
-            "mean_cold_af_pct": round(float(np.mean([x["cold_af_pct"] for x in zv])), 2),
         }
 
+    attrition["n_evaluated"] = len(vals)
     return {
         "cohort": cohort_label,
         "n_units": len(vals),
         "n_countries": len({v["country"] for v in vals}),
+        "n_clusters": boot_crpss["n_clusters"],
+        "attrition": attrition,
         "partition": {
             "train_start_min_year": int(min(v["train_start_year"] for v in vals)),
-            "train_cutoff": train_cutoff,
-            "inner_val_start": inner_val_start,
-            "test_start": test_start,
-            "n_train_unit_weeks": n_train_tot,
-            "n_inner_cv_unit_weeks": n_inner_tot,
-            "n_blind_test_cold_unit_weeks": n_test_tot,
+            "train_cutoff": train_cutoff, "inner_val_start": inner_val_start, "test_start": test_start, "test_end": test_end,
+            "lag_mort_weeks": lag_mort_weeks, "lag_pathogen_weeks": lp,
+            "n_train_unit_weeks": n_train_tot, "n_inner_cv_unit_weeks": n_inner_tot, "n_test_cold_unit_weeks": n_test_tot,
         },
         "summary": {
             "n_positive_crpss": int(np.sum(crpss_arr > 0)),
             "pct_positive_crpss": round(100.0 * float(np.mean(crpss_arr > 0)), 1),
-            "mean_crpss_pct": boot_crpss["mean"],
-            "crpss_boot_ci95": boot_crpss["ci95"],
-            "crpss_boot_p_value": boot_crpss["p_value"],
-            "crpss_wilcoxon_p_value": boot_crpss["wilcoxon_p"],
+            "mean_crpss_pct": boot_crpss["mean"], "crpss_cluster_ci95": boot_crpss["ci95"], "crpss_cluster_p": boot_crpss["p_value"],
             "median_crpss_pct": round(float(np.median(crpss_arr)), 2),
             "iqr_crpss_pct": [round(float(np.percentile(crpss_arr, 25)), 2), round(float(np.percentile(crpss_arr, 75)), 2)],
             "mean_crpss_unpooled_pct": round(float(np.mean(unp_arr)), 2),
-            "mean_blup_gain_pp": round(float(np.mean(crpss_arr - unp_arr)), 2),
-            "mean_rwiss_pct": boot_rwiss["mean"],
-            "rwiss_boot_ci95": boot_rwiss["ci95"],
-            "mean_nb2_log_score_skill": round(float(np.mean(ls_arr)), 4),
-            "mean_rmse_skill_pct": round(float(np.mean(rmse_arr)), 2),
-            "mean_cov50_pct": round(float(np.mean(cov50_arr)), 1),
-            "mean_cov95_pct": round(float(np.mean(cov95_arr)), 1),
-            "mean_cold_af_pct": round(float(np.mean(af_arr)), 2),
+            "mean_blup_gain_pp": boot_blup["mean"], "blup_gain_cluster_ci95": boot_blup["ci95"],
+            "mean_rwiss_pct": boot_rwiss["mean"], "rwiss_cluster_ci95": boot_rwiss["ci95"],
+            "mean_crpss_persistence_pct": boot_pers["mean"], "crpss_persistence_cluster_ci95": boot_pers["ci95"],
+            "mean_crpss_observed_on_persistence_weeks_pct": boot_obs_pw["mean"],
+            "weather_information_gain_pp": boot_wx["mean"], "weather_information_gain_cluster_ci95": boot_wx["ci95"],
+            "mean_crpss_m0_vs_naive_pct": boot_m0n["mean"], "crpss_m0_vs_naive_cluster_ci95": boot_m0n["ci95"],
+            "mean_crpss_m4_vs_naive_pct": boot_m4n["mean"], "crpss_m4_vs_naive_cluster_ci95": boot_m4n["ci95"],
+            "mean_nb2_log_score_skill": round(float(np.mean([v["nb2_log_score_skill"] for v in vals])), 4),
+            "mean_rmse_skill_pct": round(float(np.mean([v["rmse_skill_pct"] for v in vals])), 2),
+            "mean_cov50_pct": round(float(np.mean([v["cov50_pct"] for v in vals])), 1),
+            "mean_cov95_pct": round(float(np.mean([v["cov95_pct"] for v in vals])), 1),
+            "mean_cov50_m0_pct": round(float(np.mean([v["cov50_m0_pct"] for v in vals])), 1),
+            "mean_cov95_m0_pct": round(float(np.mean([v["cov95_m0_pct"] for v in vals])), 1),
+            "mean_cold_af_pct": round(float(np.mean([v["cold_af_pct"] for v in vals])), 2),
+            "pct_mmt_at_search_bound": round(100.0 * float(np.mean([v["mmt_at_search_bound"] for v in vals])), 1),
             "pooled_roc_auc_15pct": round(auc15, 3) if auc15 is not None else None,
             "pooled_pr_auc_15pct": round(pr15, 3) if pr15 is not None else None,
-            "pooled_brier_15pct": round(bs15, 4),
-            "pooled_bss_15pct": round(bss15, 3),
+            "pooled_event_rate_15pct": round(float(np.mean(yb15_all)), 4),
+            "pooled_brier_15pct": round(bs15, 4), "pooled_bss_15pct": round(bss15, 3),
             "pooled_roc_auc_z2": round(aucz2, 3) if aucz2 is not None else None,
             "pooled_pr_auc_z2": round(prz2, 3) if prz2 is not None else None,
+            "pooled_event_rate_z2": round(float(np.mean(ybz2_all)), 4),
             "pooled_bss_z2": round(bssz2, 3),
             "eb_tail_rho": round(rho_eb, 3),
+            "mean_blup_crossbasis_2x3": np.round(np.mean(np.vstack([fitted_models[k]["beta_blup"][:6] for k in fitted_models if len(fitted_models[k]["beta_blup"]) >= 6]), axis=0), 4).reshape(2, 3).tolist() if fitted_models else [],
+            "mean_blup_pathogen": np.round(np.mean(np.vstack([fitted_models[k]["beta_path"] for k in fitted_models if len(fitted_models[k]["beta_path"]) == 2]), axis=0), 4).tolist() if any(len(fitted_models[k]["beta_path"]) == 2 for k in fitted_models) else [],
             "reml_meta_diagnostics": {k: v for k, v in meta_diag.items() if k not in ("gamma", "mu_m", "sd_m", "psi_mat")},
             "pit_hist_10bins": [int(x) for x in np.histogram(pit_all, bins=np.linspace(0.0, 1.0, 11))[0]],
             "reliability_bins_15pct": _equal_mass_reliability_bins(yb15_all, pr15_all, n_bins=8),
@@ -1848,139 +2119,236 @@ def extract_empirical_dlnm_surfaces(
 
 
 # =============================================================================
-# LAYER II: REAL ARCHIVED OPERATIONAL NOAA GFS-MEX (53 US STATES, D+1..D+8) + BC-30
+# WEATHER-INFORMATION LADDER: PERSISTENCE, ARCHIVED GFS-MEX (RAW, BC-30), OBSERVED
 # =============================================================================
 
-def run_noaa_gfsmex_bc30_verification(
+def _gfs_lookup_tables(gu: pd.DataFrame, obs_t: pd.Series, obs_q: pd.Series):
+    """Forecast lookups by (run_date, lead) and causal 30-day bias by lead (errors valid up to run_date - 2 days)."""
+    fc = {}
+    for r in gu.itertuples(index=False):
+        fc[(pd.Timestamp(r.run_date), int(r.lead_d))] = (float(r.tavg), float(r.qv2m))
+    bias_t, bias_q = {}, {}
+    for lead, gl in gu.groupby("lead_d"):
+        d = pd.DatetimeIndex(pd.to_datetime(gl["date"]))
+        et = pd.Series(gl["tavg"].to_numpy(dtype=float) - obs_t.reindex(d).to_numpy(dtype=float), index=d).dropna().sort_index()
+        eq = pd.Series(gl["qv2m"].to_numpy(dtype=float) - obs_q.reindex(d).to_numpy(dtype=float), index=d).dropna().sort_index()
+        et = et[~et.index.duplicated(keep="last")]
+        eq = eq[~eq.index.duplicated(keep="last")]
+        bias_t[int(lead)] = et.rolling("30D", min_periods=10).mean()
+        bias_q[int(lead)] = eq.rolling("30D", min_periods=10).mean()
+    return fc, bias_t, bias_q
+
+
+def _asof_bias(series: Optional[pd.Series], when: pd.Timestamp) -> float:
+    if series is None or series.empty:
+        return 0.0
+    s = series[series.index <= when]
+    if s.empty or not np.isfinite(s.iloc[-1]):
+        return 0.0
+    return float(s.iloc[-1])
+
+
+def run_weather_information_ladder(
     na_units: Dict[str, Dict[str, Any]],
     fitted_models: Dict[str, Dict[str, Any]],
-    gfsmex_df: pd.DataFrame,
+    gfs_daily: pd.DataFrame,
     train_cutoff: str,
     test_start: str,
+    lag_mort_weeks: int = 3,
 ) -> Dict[str, Any]:
-    """Evaluate ARTIC using real archived operational NOAA NCEP GFS-MEX 00 UTC runs (D+1..D+8)
-    across US jurisdictions, comparing Raw NWP vs causal BC-30 rolling 30-day bias-corrected NWP."""
-    if gfsmex_df.empty:
-        return {"source": "NOAA NCEP GFS-MEX 00 UTC (IEM MOS)", "n_units": 0, "horizons": {}}
+    """Operational value of weather information for 53 US jurisdictions using archived GFS-MEX 00 UTC MOS.
 
+    Forecasts are issued from the 00 UTC run of the Sunday before each target ISO week (weather up to the end of
+    that Sunday is treated as observed), so target days Monday to Sunday have leads 1 to 7. Ladder: persistence
+    (no forecast), raw GFS-MEX, causal BC-30 GFS-MEX, observed weather. Fixed-lead experiments (every target day
+    at the same lead L = 1..7) describe degradation with lead time. All scenarios are scored on the same weeks.
+    """
+    out: Dict[str, Any] = {"source": "NOAA NCEP GFS-MEX 00 UTC MOS, local-day (Tmax + Tmin) / 2, issued from the Sunday 00 UTC run", "n_units": 0}
+    if gfs_daily is None or gfs_daily.empty:
+        return out
+    spec = ModelSpec("M4", True, True, True, True, True, lag_mort_weeks, 1)
+    cutoff_ts, te_ts = pd.Timestamp(train_cutoff), pd.Timestamp(test_start)
+    g = gfs_daily.copy()
+    g["run_date"] = pd.to_datetime(g["run_date"])
+    g["date"] = pd.to_datetime(g["date"])
+
+    names_main = ["persistence", "gfs_raw_weekahead", "gfs_bc30_weekahead"]
+    names_fl = [f"gfs_{m}_lead{L}" for m in ("raw", "bc30") for L in range(1, 8)]
+    per_unit: Dict[str, Dict[str, Any]] = {}
+    for uid in sorted(na_units):
+        if not uid.startswith("US-") or uid not in fitted_models:
+            continue
+        u, fm = na_units[uid], fitted_models[uid]
+        if u.get("daily") is None:
+            continue
+        gu = g[g["unit_id"] == uid]
+        if gu.empty:
+            continue
+        obs_t = pd.Series(np.asarray(u["daily"]["tavg"], dtype=float), index=u["daily"]["date"])
+        obs_q = pd.Series(np.asarray(u["daily"]["qv2m"], dtype=float), index=u["daily"]["date"])
+        obs_t = obs_t[~obs_t.index.duplicated(keep="last")]
+        obs_q = obs_q[~obs_q.index.duplicated(keep="last")]
+        fc, bias_t, bias_q = _gfs_lookup_tables(gu, obs_t, obs_q)
+
+        def _make_weekahead(bc: bool):
+            def _fn(ws, t_o, q_o, t_pr, q_pr):
+                rd = ws - pd.Timedelta(days=1)
+                ts, qs = [], []
+                for j in range(7):
+                    v = fc.get((rd, j + 1))
+                    if v is None:
+                        return None
+                    bt = _asof_bias(bias_t.get(j + 1), rd - pd.Timedelta(days=1)) if bc else 0.0
+                    bq = _asof_bias(bias_q.get(j + 1), rd - pd.Timedelta(days=1)) if bc else 0.0
+                    ts.append(v[0] - bt)
+                    qs.append(max(0.2, v[1] - bq))
+                return np.asarray(ts), np.asarray(qs)
+            return _fn
+
+        def _make_fixed(lead: int, bc: bool):
+            def _fn(ws, t_o, q_o, t_pr, q_pr):
+                ts, qs = [], []
+                for j in range(7):
+                    rd = ws + pd.Timedelta(days=j - lead)
+                    v = fc.get((rd, lead))
+                    if v is None:
+                        return None
+                    bt = _asof_bias(bias_t.get(lead), rd - pd.Timedelta(days=1)) if bc else 0.0
+                    bq = _asof_bias(bias_q.get(lead), rd - pd.Timedelta(days=1)) if bc else 0.0
+                    ts.append(v[0] - bt)
+                    qs.append(max(0.2, v[1] - bq))
+                return np.asarray(ts), np.asarray(qs)
+            return _fn
+
+        df_p = u["df"]
+        dt = pd.DatetimeIndex(df_p["date"])
+        y = df_p["deaths"].to_numpy(dtype=float)
+        valid = ~np.isnan(y)
+        te_m = (dt >= te_ts) & _cold_season_mask(dt, u["lat"]) & valid
+        wks = list(pd.DatetimeIndex(df_p.loc[te_m, "date"]).normalize())
+        fns = {"persistence": persistence_scenario, "gfs_raw_weekahead": _make_weekahead(False), "gfs_bc30_weekahead": _make_weekahead(True)}
+        for L in range(1, 8):
+            fns[f"gfs_raw_lead{L}"] = _make_fixed(L, False)
+            fns[f"gfs_bc30_lead{L}"] = _make_fixed(L, True)
+        scen_df, masks, mae = {}, {}, {}
+        for nm, fn in fns.items():
+            dl = weekly_weather_scenario_deltas(u["daily"], u["clim"], wks, fn)
+            df_s, vm = apply_weather_scenario(df_p, dl)
+            scen_df[nm], masks[nm] = df_s, vm
+        # Weekly mean temperature error of the week-ahead scenarios
+        for nm in names_main:
+            errs = []
+            for ws in wks:
+                t_o = obs_t.reindex(pd.date_range(ws, periods=7)).to_numpy(dtype=float)
+                pr = obs_t.reindex(pd.date_range(ws - pd.Timedelta(days=28), periods=28)).to_numpy(dtype=float)
+                if not (np.all(np.isfinite(t_o)) and np.all(np.isfinite(pr))):
+                    continue
+                res = fns[nm](ws, t_o, None, pr, np.full(28, 4.0))
+                if res is not None:
+                    errs.append(abs(float(np.mean(res[0])) - float(np.mean(t_o))))
+            mae[nm] = float(np.mean(errs)) if errs else np.nan
+
+        common = te_m.copy()
+        for nm in names_main + names_fl:
+            common &= masks[nm]
+        if int(common.sum()) < 8:
+            continue
+        p_roll = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, None, cutoff_ts, spec, fm["beta_blup"], fm["cov_blup"],
+                                               fm["beta_path"], fm["V_path"], ar_alpha=fm["ar_alpha"], kappa_disp=fm["kappa"], scenarios=scen_df)
+        b, sb = p_roll["baseline"][common], p_roll["sig_base"][common]
+        rec = {"n_weeks": int(common.sum()), "cluster": spatial_cluster_id(uid, "US"),
+               "observed": crpss_score(y[common], p_roll["pred"][common], p_roll["sig_mod"][common], b, sb)}
+        for nm in names_main + names_fl:
+            sp = p_roll["scenarios"][nm]
+            rec[nm] = crpss_score(y[common], sp["pred"][common], sp["sig_mod"][common], b, sb)
+        _, _, l95, h95, _ = nb2_intervals_and_pit(y[common], p_roll["scenarios"]["gfs_bc30_weekahead"]["pred"][common], p_roll["scenarios"]["gfs_bc30_weekahead"]["sig_mod"][common], seed=5)
+        rec["cov95_bc30_weekahead"] = 100.0 * float(np.mean((y[common] >= l95) & (y[common] <= h95)))
+        rec.update({f"tmae_{k}": v for k, v in mae.items()})
+        per_unit[uid] = rec
+
+    if not per_unit:
+        return out
+    cl = [v["cluster"] for v in per_unit.values()]
+
+    def _cb(key: str, seed: int) -> Dict[str, Any]:
+        return cluster_bootstrap_mean(np.array([v[key] for v in per_unit.values()], dtype=float), cl, 5000, seed)
+
+    def _cbd(a: str, b: str, seed: int) -> Dict[str, Any]:
+        return cluster_bootstrap_mean(np.array([v[a] - v[b] for v in per_unit.values()], dtype=float), cl, 5000, seed)
+
+    ladder = {nm: _cb(nm, 300 + i) for i, nm in enumerate(["persistence", "gfs_raw_weekahead", "gfs_bc30_weekahead", "observed"])}
+    fixed = {}
+    for L in range(1, 8):
+        fixed[f"lead{L}"] = {"raw": _cb(f"gfs_raw_lead{L}", 400 + L), "bc30": _cb(f"gfs_bc30_lead{L}", 500 + L)}
+    out.update({
+        "n_units": len(per_unit),
+        "n_unit_weeks": int(sum(v["n_weeks"] for v in per_unit.values())),
+        "ladder_crpss": ladder,
+        "fixed_lead_crpss": fixed,
+        "paired": {
+            "bc30_minus_raw_weekahead": _cbd("gfs_bc30_weekahead", "gfs_raw_weekahead", 601),
+            "bc30_minus_persistence_weekahead": _cbd("gfs_bc30_weekahead", "persistence", 602),
+            "observed_minus_bc30_weekahead": _cbd("observed", "gfs_bc30_weekahead", 603),
+            "observed_minus_persistence": _cbd("observed", "persistence", 604),
+        },
+        "weekly_tmean_mae_c": {nm: round(float(np.nanmean([v[f"tmae_{nm}"] for v in per_unit.values()])), 2) for nm in names_main},
+        "mean_cov95_bc30_weekahead_pct": round(float(np.mean([v["cov95_bc30_weekahead"] for v in per_unit.values()])), 1),
+        "per_unit": {k: {kk: (round(vv, 2) if isinstance(vv, float) else vv) for kk, vv in v.items()} for k, v in per_unit.items()},
+    })
+    return out
+
+
+def run_temperature_noise_sensitivity(
+    units: Dict[str, Dict[str, Any]],
+    fitted_models: Dict[str, Dict[str, Any]],
+    train_cutoff: str,
+    test_start: str,
+    sigma_grid: Tuple[float, ...] = (0.0, 1.0, 2.0, 3.0, 4.0, 5.0),
+) -> List[Dict[str, Any]]:
+    """Skill when target-week daily temperatures carry independent Gaussian errors of SD sigma (deg C), applied to
+    all cross-basis, humidity and shock terms. sigma = 0 reproduces the observed-weather evaluation."""
     spec = ModelSpec("M4", True, True, True, True, True, 3, 1)
-    g = gfsmex_df.copy()
-    g["dt"] = pd.to_datetime(g["date"])
-    iso = g["dt"].dt.isocalendar()
-    g["time_key"] = [f"{int(y):04d}-W{int(w):02d}" for y, w in zip(iso["year"], iso["week"])]
-
-    # Map observed weekly weather per unit for causal BC-30 rolling bias computation
-    obs_map = {}
-    for uid, u in na_units.items():
-        if uid.startswith("US-"):
-            obs_map[uid] = u["df"][["time_key", "date", "tavg", "tmin", "qv2m"]].copy()
-
-    horizons_out: Dict[str, Any] = {}
-    d7_bc_gains: List[float] = []
-
-    for lead_d in range(1, 9):
-        sub_l = g[g["lead_d"] == lead_d].copy()
-        wk_l = sub_l.groupby(["unit_id", "time_key"], as_index=False).agg(
-            tavg_raw=("tavg", "mean"),
-            tmin_raw=("tmin", "mean"),
-            qv2m_raw=("qv2m", "mean"),
-        )
-        raw_crpss, bc_crpss, raw_mae, bc_mae, bc_cov95, bc_rwiss = [], [], [], [], [], []
-        yb_all, pr_all = [], []
-
-        for uid, grp in wk_l.groupby("unit_id"):
-            uid_s = str(uid)
-            u, fm = na_units.get(uid_s), fitted_models.get(uid_s)
-            if not u or not fm:
+    cutoff_ts, te_ts = pd.Timestamp(train_cutoff), pd.Timestamp(test_start)
+    res_by_sigma: Dict[float, List[float]] = {s: [] for s in sigma_grid}
+    cl: List[str] = []
+    for uid in sorted(fitted_models):
+        u, fm = units.get(uid), fitted_models[uid]
+        if not u or u.get("daily") is None:
+            continue
+        df_p = u["df"]
+        dt = pd.DatetimeIndex(df_p["date"])
+        y = df_p["deaths"].to_numpy(dtype=float)
+        te_m = (dt >= te_ts) & _cold_season_mask(dt, u["lat"]) & (~np.isnan(y))
+        wks = list(pd.DatetimeIndex(df_p.loc[te_m, "date"]).normalize())
+        scen = {}
+        masks = []
+        for s in sigma_grid:
+            if s <= 0.0:
                 continue
-            df_p = u["df"].merge(grp[["time_key", "tavg_raw", "tmin_raw", "qv2m_raw"]], on="time_key", how="left")
-            dt = pd.DatetimeIndex(df_p["date"])
-            y = df_p["deaths"].to_numpy(dtype=float)
-            is_cold = _cold_season_mask(dt, u["lat"])
-            valid = (~np.isnan(y)) & df_p["tavg_raw"].notna().to_numpy()
-            te_m = (dt >= pd.Timestamp(test_start)) & is_cold & valid
-            tr_m = dt < pd.Timestamp(train_cutoff)
-            if int(te_m.sum()) < 8:
-                continue
+            rng = np.random.default_rng(int(1000 * s) + sum(ord(c) for c in uid))
 
-            t_obs = df_p["tavg"].to_numpy(dtype=float)
-            q_obs = df_p["qv2m"].to_numpy(dtype=float)
-            t_raw = df_p["tavg_raw"].to_numpy(dtype=float)
-            q_raw = df_p["qv2m_raw"].to_numpy(dtype=float)
-
-            # Causal BC-30 rolling 4-week (~30-day) lead-specific bias correction (shifted by 1+ weeks -> zero leakage!)
-            bias_t = pd.Series(t_raw - t_obs).shift(1).rolling(4, min_periods=2).mean().fillna(0.0).to_numpy(dtype=float)
-            bias_q = pd.Series(q_raw - q_obs).shift(1).rolling(4, min_periods=2).mean().fillna(0.0).to_numpy(dtype=float)
-            t_bc = t_raw - bias_t
-            q_bc = np.maximum(0.2, q_raw - bias_q)
-
-            raw_mae.append(float(np.mean(np.abs(t_raw[te_m] - t_obs[te_m]))))
-            bc_mae.append(float(np.mean(np.abs(t_bc[te_m] - t_obs[te_m]))))
-
-            mmt, q35 = float(fm["clim"]["mmt_c"]), float(fm["clim"].get("q35_gkg", 4.0))
-            scale_c = float(fm["clim"].get("cold_scale_c", 15.0))
-            for mode_lbl, t_use, q_use, acc_c in [("raw", t_raw, q_raw, raw_crpss), ("bc30", t_bc, q_bc, bc_crpss)]:
-                df_fc = df_p.copy()
-                # Substitute operational forecast anomaly into acute (cb_00, cb_10) & moisture (dry_qv) components
-                F_fc = cold_exposure_basis(t_use, mmt, scale_c=scale_c)
-                F_ob = cold_exposure_basis(t_obs, mmt, scale_c=scale_c)
-                d_f0 = F_fc[:, 0] - F_ob[:, 0]
-                d_f1 = F_fc[:, 1] - F_ob[:, 1]
-                d_qv = (np.maximum(0.0, q35 - q_use) * (t_use < mmt) - np.maximum(0.0, q35 - q_obs) * (t_obs < mmt)) / max(q35, 1.0)
-                idx_te = np.where(te_m)[0]
-                for col, dlt in [("cb_00", d_f0), ("cb_10", d_f1), ("dry_qv", 0.5 * d_qv)]:
-                    arr = df_fc[col].to_numpy(dtype=float).copy()
-                    arr[idx_te] = np.maximum(0.0, arr[idx_te] + dlt[idx_te])
-                    df_fc[col] = arr
-                p_fc = _predict_rolling_test_seasons(
-                    df_fc, u["lat"], pd.Timestamp(test_start), None, pd.Timestamp(train_cutoff), spec,
-                    fm["beta_blup"], fm["cov_blup"], fm["beta_path"], fm["V_path"],
-                    ar_alpha=fm["ar_alpha"], kappa_disp=fm["kappa"],
-                )
-                y_te, b_te, sb_te, pm_te, sm_te = y[te_m], p_fc["baseline"][te_m], p_fc["sig_base"][te_m], p_fc["pred"][te_m], p_fc["sig_mod"][te_m]
-                c_val = crpss_score(y_te, pm_te, sm_te, b_te, sb_te)
-                acc_c.append(c_val)
-                if mode_lbl == "bc30":
-                    wb = wis_nb2_decomposition(y_te, b_te, sb_te)["wis"]
-                    wm = wis_nb2_decomposition(y_te, pm_te, sm_te)["wis"]
-                    bc_rwiss.append(float(100.0 * (1.0 - float(np.mean(wm)) / max(float(np.mean(wb)), 1e-9))))
-                    _, _, l95, h95, _ = nb2_intervals_and_pit(y_te, pm_te, sm_te, seed=20 + lead_d)
-                    bc_cov95.append(100.0 * float(np.mean((y_te >= l95) & (y_te <= h95))))
-                    yb_all.append(((y_te - b_te) / np.maximum(b_te, 1.0) >= 0.15).astype(int))
-                    pr_all.append(_nb2_surge_prob(b_te, sb_te, pm_te, p_fc["sig_nat"][te_m], fm["rho_eb"], mode="rel15"))
-
-            if lead_d == 7 and len(bc_crpss) == len(raw_crpss):
-                d7_bc_gains.append(bc_crpss[-1] - raw_crpss[-1])
-
-        b_raw = _bootstrap_paired_ci_p(np.asarray(raw_crpss), 5000, 80 + lead_d)
-        b_bc = _bootstrap_paired_ci_p(np.asarray(bc_crpss), 5000, 90 + lead_d)
-        yb_cat = np.concatenate(yb_all) if yb_all else np.array([0, 1])
-        pr_cat = np.concatenate(pr_all) if pr_all else np.array([0.5, 0.5])
-        _, bss_h = brier_skill_score(yb_cat, pr_cat)
-        auc_h = float(roc_auc_score(yb_cat, pr_cat)) if yb_cat.sum() >= 3 else None
-
-        horizons_out[f"D+{lead_d}"] = {
-            "lead_days": lead_d,
-            "n_units": len(bc_crpss),
-            "raw_tmean_mae_c": round(float(np.mean(raw_mae)), 2) if raw_mae else 0.0,
-            "bc30_tmean_mae_c": round(float(np.mean(bc_mae)), 2) if bc_mae else 0.0,
-            "raw_mean_crpss_pct": b_raw["mean"],
-            "raw_crpss_ci95": b_raw["ci95"],
-            "bc30_mean_crpss_pct": b_bc["mean"],
-            "bc30_crpss_ci95": b_bc["ci95"],
-            "bc30_mean_rwiss_pct": round(float(np.mean(bc_rwiss)), 2) if bc_rwiss else 0.0,
-            "bc30_pooled_roc_auc_15pct": round(auc_h, 3) if auc_h is not None else None,
-            "bc30_pooled_bss_15pct": round(bss_h, 3),
-            "bc30_mean_cov95_pct": round(float(np.mean(bc_cov95)), 1) if bc_cov95 else 0.0,
-        }
-
-    bc_d7_boot = _bootstrap_paired_ci_p(np.asarray(d7_bc_gains), 10000, 99) if d7_bc_gains else {"mean": 0.0, "ci95": [0.0, 0.0], "p_value": 1.0}
-    return {
-        "source": "NOAA NCEP GFS-MEX 00 UTC Archived Operational Runs (IEM MOS) with Causal BC-30 Bias Correction",
-        "n_units": int(g["unit_id"].nunique()),
-        "horizons": horizons_out,
-        "bc30_vs_raw_d7_delta_crpss_pp": bc_d7_boot,
-    }
+            def _fn(ws, t_o, q_o, t_pr, q_pr, _s=s, _rng=rng):
+                return t_o + _rng.normal(0.0, _s, size=7), q_o
+            df_s, vm = apply_weather_scenario(df_p, weekly_weather_scenario_deltas(u["daily"], u["clim"], wks, _fn))
+            scen[f"s{s}"] = df_s
+            masks.append(vm)
+        common = te_m.copy()
+        for vm in masks:
+            common &= vm
+        if int(common.sum()) < 8:
+            continue
+        p_roll = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, None, cutoff_ts, spec, fm["beta_blup"], fm["cov_blup"],
+                                               fm["beta_path"], fm["V_path"], ar_alpha=fm["ar_alpha"], kappa_disp=fm["kappa"], scenarios=scen)
+        b, sb = p_roll["baseline"][common], p_roll["sig_base"][common]
+        for s in sigma_grid:
+            src = p_roll if s <= 0.0 else p_roll["scenarios"][f"s{s}"]
+            res_by_sigma[s].append(crpss_score(y[common], src["pred"][common], src["sig_mod"][common], b, sb))
+        cl.append(spatial_cluster_id(uid, u.get("country", uid)))
+    out = []
+    for s in sigma_grid:
+        bb = cluster_bootstrap_mean(np.asarray(res_by_sigma[s]), cl, 3000, 123)
+        out.append({"sigma_temp_c": s, "n_units": bb["n_units"], "mean_crpss_pct": bb["mean"], "ci95": bb["ci95"]})
+    return out
 
 
 # =============================================================================
@@ -1991,6 +2359,7 @@ def run_loco_spatial_external_validation(
     sov_units: Dict[str, Dict[str, Any]],
     train_cutoff: str,
     test_start: str,
+    test_end: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Leave-one-country-out (LOCO) spatial external validation using Stage-2 Cholesky REML meta-analytic priors."""
     spec_bio = ModelSpec("M2", True, True, False, True, False, 3, 1)
@@ -2029,10 +2398,13 @@ def run_loco_spatial_external_validation(
         is_cold = _cold_season_mask(dt, u["lat"])
         valid = ~np.isnan(y)
         te_m = (dt >= te_ts) & is_cold & valid
+        te_end_ts = pd.Timestamp(test_end) if test_end else None
+        if te_end_ts is not None:
+            te_m &= dt <= te_end_ts
         if int(te_m.sum()) < 8:
             continue
 
-        p_loco = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, None, cutoff_ts, spec_bio, beta_meta, cov_meta, np.zeros(0), np.zeros((0, 0)), ar_alpha=0.0, kappa_disp=1.0)
+        p_loco = _predict_rolling_test_seasons(df_p, u["lat"], te_ts, None, cutoff_ts, spec_bio, beta_meta, cov_meta, np.zeros(0), np.zeros((0, 0)), ar_alpha=0.0, kappa_disp=1.0, te_end_ts=te_end_ts)
         y_te, b_te, sb_te, pm_te, sm_te = y[te_m], p_loco["baseline"][te_m], p_loco["sig_base"][te_m], p_loco["pred"][te_m], p_loco["sig_mod"][te_m]
         c_vec_m = crps_nb2(y_te, pm_te, sm_te)
         c_vec_b = crps_nb2(y_te, b_te, sb_te)
@@ -2077,7 +2449,7 @@ def run_loco_spatial_external_validation(
 
 
 # =============================================================================
-# SENSITIVITY ANALYSES (CAMS PM2.5 & CONTROLLED METEOROLOGICAL ERROR PROPAGATION)
+# SENSITIVITY ANALYSES (CAMS PM2.5)
 # =============================================================================
 
 def run_cams_pm25_sensitivity(
@@ -2138,50 +2510,6 @@ def run_cams_pm25_sensitivity(
         "delta_boot_p_value": boot["p_value"],
         "delta_wilcoxon_p_value": boot["wilcoxon_p"],
     }
-
-
-def run_meteorological_error_propagation_sensitivity(
-    units: Dict[str, Dict[str, Any]],
-    fitted_models: Dict[str, Dict[str, Any]],
-    train_cutoff: str,
-    test_start: str,
-    sigma_grid: Tuple[float, ...] = (0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 4.5),
-) -> List[Dict[str, Any]]:
-    """Controlled meteorological error-propagation sensitivity curve (sigma_T in 0..4.5 deg C) for predictability horizon analysis."""
-    spec = ModelSpec("M4", True, True, True, True, True, 3, 1)
-    rng = np.random.default_rng(123)
-    out = []
-    for sig_t in sigma_grid:
-        c_list = []
-        for uid, fm in fitted_models.items():
-            u = units.get(uid)
-            if not u:
-                continue
-            df_p = u["df"]
-            dt = pd.DatetimeIndex(df_p["date"])
-            y = df_p["deaths"].to_numpy(dtype=float)
-            te_m = (dt >= pd.Timestamp(test_start)) & _cold_season_mask(dt, u["lat"]) & (~np.isnan(y))
-            tr_m = dt < pd.Timestamp(train_cutoff)
-            if int(te_m.sum()) < 8:
-                continue
-            df_fc = df_p.copy()
-            if sig_t > 0.0:
-                mmt = float(fm["clim"]["mmt_c"])
-                scale_c = float(fm["clim"].get("cold_scale_c", 15.0))
-                t_obs = df_p["tavg"].to_numpy(dtype=float)
-                eps = rng.normal(0.0, sig_t, size=len(t_obs))
-                F_fc = cold_exposure_basis(t_obs + eps, mmt, scale_c=scale_c)
-                F_ob = cold_exposure_basis(t_obs, mmt, scale_c=scale_c)
-                idx_te = np.where(te_m)[0]
-                for col, dlt in [("cb_00", F_fc[:, 0] - F_ob[:, 0]), ("cb_10", F_fc[:, 1] - F_ob[:, 1])]:
-                    arr = df_fc[col].to_numpy(dtype=float).copy()
-                    arr[idx_te] = np.maximum(0.0, arr[idx_te] + dlt[idx_te])
-                    df_fc[col] = arr
-            p_fc = _predict_rolling_test_seasons(df_fc, u["lat"], pd.Timestamp(test_start), None, pd.Timestamp(train_cutoff), spec, fm["beta_blup"], fm["cov_blup"], fm["beta_path"], fm["V_path"], ar_alpha=fm["ar_alpha"], kappa_disp=fm["kappa"])
-            c_list.append(crpss_score(y[te_m], p_fc["pred"][te_m], p_fc["sig_mod"][te_m], p_fc["baseline"][te_m], p_fc["sig_base"][te_m]))
-        b = _bootstrap_paired_ci_p(np.asarray(c_list), 2000, 123)
-        out.append({"sigma_temp_c": sig_t, "n_units": len(c_list), "mean_crpss_pct": b["mean"], "ci95": b["ci95"]})
-    return out
 
 
 # =============================================================================
@@ -2269,66 +2597,63 @@ def _recenter_units_to_empirical_mmt(
     us_viral: Dict[str, Dict[str, float]],
     train_cutoff: str,
 ) -> None:
-    """Estimate mortality-derived empirical MMT & MMP per cohort and rebuild centered 2 x 3 cross-basis."""
+    """Estimate mortality-derived MMT per cohort (pre-cutoff data only) and rebuild the centred cross-basis."""
     mmt_map = _estimate_cohort_empirical_mmt(units, train_cutoff)
-    for uid, (mmt_c, mmp_pct) in mmt_map.items():
+    for uid, (mmt_c, mmp_pct, at_bound) in mmt_map.items():
         u = units.get(uid)
         if not u:
             continue
         res = aggregate_multi_metro_exposure(u["anchors"], st_cache, u["lat"], train_cutoff, mmt_override_c=mmt_c)
         if res is None:
             continue
-        wk_df, clim = res
+        wk_df, clim, daily = res
         clim["mmp_pct"] = mmp_pct
-        m_df = u["mort_df"]
-        merged = wk_df.merge(m_df[["time_key", "deaths"]], on="time_key", how="left")
+        clim["mmt_at_bound"] = bool(at_bound)
+        merged = wk_df.merge(u["mort_df"][["time_key", "deaths"]], on="time_key", how="left")
         v_map = us_viral.get(uid) if uid.startswith("US-") else iso3_viral.get(u.get("iso3", u.get("country", uid)), {})
         merged["viral_idx"] = merged["time_key"].map(v_map).fillna(0.0)
         u["df"] = merged
         u["clim"] = clim
+        u["daily"] = daily
 
 
-def run_full_canonical_validation(
-    train_cutoff: str = "2023-10-01",
-    inner_val_start: str = "2022-05-01",
-    test_start: str = "2023-11-15",
-) -> Dict[str, Any]:
-    """Execute the complete multi-scale ARTIC v1.0.0 validation and export global_multiscale_validation.json."""
-    logger.info("Loading 2000 - 2026 international open-data repositories...")
-    sov_df = fetch_oecd_eu_sovereign_weekly()
-    us_df = fetch_us_cdc_state_weekly()
-    sc_df = fetch_statcan_weekly_mortality()
-    nuts2_df = fetch_eurostat_nuts2()
-    nuts3_df = fetch_eurostat_nuts3()
-    nhsn_df = fetch_us_cdc_nhsn_respiratory_weekly()
-    erviss_df = fetch_ecdc_erviss_weekly()
-    flunet_df = fetch_who_flunet_global()
-    wb_demo = fetch_worldbank_demography()
-    eu_demo = fetch_eurostat_subnational_demography()
-    us_census_el = fetch_us_census_state_elderly_share()
-    ca_census_el = fetch_statcan_provincial_elderly_share()
+def load_open_data() -> Dict[str, Any]:
+    """Load all cached open repositories (mortality, surveillance, demography, geography)."""
+    logger.info("Loading open-data repositories...")
+    raw = {
+        "sov_df": fetch_oecd_eu_sovereign_weekly(),
+        "us_df": fetch_us_cdc_state_weekly(),
+        "sc_df": fetch_statcan_weekly_mortality(),
+        "nuts2_df": fetch_eurostat_nuts2(),
+        "nuts3_df": fetch_eurostat_nuts3(),
+        "nhsn_df": fetch_us_cdc_nhsn_respiratory_weekly(),
+        "erviss_df": fetch_ecdc_erviss_weekly(),
+        "flunet_df": fetch_who_flunet_global(),
+        "wb_demo": fetch_worldbank_demography(),
+        "eu_demo": fetch_eurostat_subnational_demography(),
+        "us_census_el": fetch_us_census_state_elderly_share(),
+        "ca_census_el": fetch_statcan_provincial_elderly_share(),
+    }
     gisco = fetch_gisco_boundaries()
     cities_df = fetch_geonames_cities15000()
     stations_df = fetch_meteostat_station_catalog()
+    raw["anchors_all"] = build_population_weighted_urban_anchors(gisco, cities_df, stations_df)
+    return raw
 
-    anchors_all = build_population_weighted_urban_anchors(gisco, cities_df, stations_df)
-    iso3_viral, us_viral = _build_causal_pathogen_lookups(nhsn_df, erviss_df, flunet_df)
 
-    # Collect unique stations & 1.5-deg NASA POWER cells across all cohorts
+def build_station_cache(raw: Dict[str, Any]) -> Tuple[Dict[str, Optional[pd.DataFrame]], int, int]:
+    anchors_all = raw["anchors_all"]
     all_sids, all_cells = set(), set()
     for bucket in ("world", "us_states", "ca_provinces", "nuts2", "nuts3"):
         for meta in anchors_all[bucket].values():
             for a in meta["anchors"]:
                 all_sids.add(a["station_id"])
                 all_cells.add(snap_to_synoptic_cell(a["lat"], a["lon"]))
-
     sync_meteostat_daily_batch(list(all_sids), max_workers=16)
     nasa_map = sync_nasa_power_synoptic_grid(list(all_cells), max_workers=10, force=False)
     recent_map = fetch_openmeteo_recent_and_forecast_batch(
-        [(uid, m["lat"], m["lon"]) for uid, m in list(anchors_all["world"].items())[:45]],
-        force=False,
+        [(uid, m["lat"], m["lon"]) for uid, m in list(anchors_all["world"].items())[:45]], force=False,
     )
-
     st_cache: Dict[str, Optional[pd.DataFrame]] = {}
     for bucket in ("world", "us_states", "ca_provinces", "nuts2", "nuts3"):
         for uid, meta in anchors_all[bucket].items():
@@ -2340,212 +2665,288 @@ def run_full_canonical_validation(
                         sid, start_date="2000-01-01", elev_m=a["elev_m"],
                         nasa_df=nasa_map.get(cell), recent_stitch=recent_map.get(uid),
                     )
+    return st_cache, len(all_sids), len(nasa_map)
 
-    from artic.data_sources import EUROSTAT_TO_ISO3
 
-    def _assemble_units(mort_df: pd.DataFrame, meta_dict: Dict[str, Any], id_col: str, death_col: str, cohort_type: str) -> Dict[str, Dict[str, Any]]:
+def _iso_week_key(ts: str) -> str:
+    iso = pd.Timestamp(ts).isocalendar()
+    return f"{int(iso[0]):04d}-W{int(iso[1]):02d}"
+
+
+class CohortBuilder:
+    """Builds cohort unit dictionaries for a given training cutoff (all cutoff-dependent quantities recomputed)."""
+
+    def __init__(self, raw: Dict[str, Any], st_cache: Dict[str, Optional[pd.DataFrame]], train_cutoff: str):
+        from artic.data_sources import EUROSTAT_TO_ISO3
+        self.raw = raw
+        self.st_cache = st_cache
+        self.train_cutoff = train_cutoff
+        self.e2i = EUROSTAT_TO_ISO3
+        self.iso3_viral, self.us_viral = _build_causal_pathogen_lookups(
+            raw["nhsn_df"], raw["erviss_df"], raw["flunet_df"], cutoff_week=_iso_week_key(train_cutoff),
+        )
+        self.attrition: Dict[str, Dict[str, int]] = {}
+
+    def assemble(self, label: str, mort_df: pd.DataFrame, meta_dict: Dict[str, Any], id_col: str, death_col: str, cohort_type: str) -> Dict[str, Dict[str, Any]]:
+        raw = self.raw
         out_u: Dict[str, Dict[str, Any]] = {}
+        att = {"n_with_mortality": int(mort_df[id_col].nunique()), "no_urban_anchor": 0, "lt80_weeks": 0, "no_weather": 0}
         for uid, grp in mort_df.groupby(id_col):
             uid_s = str(uid)
             meta = meta_dict.get(uid_s)
             if not meta:
+                att["no_urban_anchor"] += 1
                 continue
             sub_m = grp[["time_key" if "time_key" in grp.columns else "time_str", death_col]].rename(
                 columns={"time_str": "time_key", death_col: "deaths"}
             ).dropna(subset=["deaths"])
             if len(sub_m) < 80:
+                att["lt80_weeks"] += 1
                 continue
-            res = aggregate_multi_metro_exposure(meta["anchors"], st_cache, meta["lat"], train_cutoff)
+            res = aggregate_multi_metro_exposure(meta["anchors"], self.st_cache, meta["lat"], self.train_cutoff)
             if res is None:
+                att["no_weather"] += 1
                 continue
-            wk_df, clim = res
+            wk_df, clim, daily = res
             iso3 = uid_s if cohort_type == "world" else (
                 "USA" if uid_s.startswith("US-") else (
-                    "CAN" if uid_s.startswith("CA-") else EUROSTAT_TO_ISO3.get(meta.get("country_iso2", uid_s[:2]), uid_s[:2])
+                    "CAN" if uid_s.startswith("CA-") else self.e2i.get(meta.get("country_iso2", uid_s[:2]), uid_s[:2])
                 )
             )
             if cohort_type == "us":
-                el_pct = float(us_census_el.get(uid_s, 17.3))
+                el_pct = float(raw["us_census_el"].get(uid_s, 17.3))
             elif cohort_type == "ca":
-                el_pct = float(ca_census_el.get(uid_s, 19.0))
+                el_pct = float(raw["ca_census_el"].get(uid_s, 19.0))
             elif cohort_type in ("nuts2", "nuts3"):
-                el_pct = float(eu_demo.get(uid_s, eu_demo.get(uid_s[:4], (wb_demo.get(iso3) or {}).get("elderly_pct", 20.5))))
+                el_pct = float(raw["eu_demo"].get(uid_s, raw["eu_demo"].get(uid_s[:4], (raw["wb_demo"].get(iso3) or {}).get("elderly_pct", 20.5))))
             else:
-                el_pct = float((wb_demo.get(iso3) or {}).get("elderly_pct", 18.5))
-
+                el_pct = float((raw["wb_demo"].get(iso3) or {}).get("elderly_pct", 18.5))
             merged = wk_df.merge(sub_m, on="time_key", how="left")
-            v_map = us_viral.get(uid_s) if uid_s.startswith("US-") else iso3_viral.get(iso3, {})
+            v_map = self.us_viral.get(uid_s) if uid_s.startswith("US-") else self.iso3_viral.get(iso3, {})
             merged["viral_idx"] = merged["time_key"].map(v_map).fillna(0.0)
             out_u[uid_s] = {
                 "id": uid_s, "name": meta["name"], "country": meta.get("country_iso2", iso3), "iso3": iso3,
                 "lat": meta["lat"], "lon": meta["lon"], "elev_m": meta["anchors"][0]["elev_m"],
                 "top_cities": meta["top_cities"], "anchors": meta["anchors"], "elderly_pct": round(el_pct, 2),
-                "mort_df": sub_m, "df": merged, "clim": clim,
+                "mort_df": sub_m, "df": merged, "clim": clim, "daily": daily,
             }
+        att["n_assembled"] = len(out_u)
+        self.attrition[label] = att
+        _recenter_units_to_empirical_mmt(out_u, self.st_cache, self.iso3_viral, self.us_viral, self.train_cutoff)
         return out_u
 
-    # Assemble cohorts
-    sov_active_df = sov_df[sov_df["is_active_feed"]].copy()
-    sov_units = _assemble_units(sov_active_df, anchors_all["world"], "iso3", "deaths_total", "world")
-    sov_all_units = _assemble_units(sov_df, anchors_all["world"], "iso3", "deaths_total", "world")
-    us_units = _assemble_units(us_df, anchors_all["us_states"], "unit_id", "deaths", "us")
-    ca_units = _assemble_units(sc_df[sc_df["unit_id"].str.startswith("CA-")], anchors_all["ca_provinces"], "unit_id", "deaths", "ca")
-    na_units = {**us_units, **ca_units}
-    nuts2_units = _assemble_units(nuts2_df, anchors_all["nuts2"], "geo", "deaths", "nuts2")
-    nuts3_units = _assemble_units(nuts3_df, anchors_all["nuts3"], "geo", "deaths", "nuts3")
+    def core_cohorts(self) -> Dict[str, Dict[str, Dict[str, Any]]]:
+        raw, an = self.raw, self.raw["anchors_all"]
+        sov_active = raw["sov_df"][raw["sov_df"]["is_active_feed"]].copy()
+        us_u = self.assemble("us_states", raw["us_df"], an["us_states"], "unit_id", "deaths", "us")
+        ca_u = self.assemble("ca_provinces", raw["sc_df"][raw["sc_df"]["unit_id"].str.startswith("CA-")], an["ca_provinces"], "unit_id", "deaths", "ca")
+        return {
+            "sov": self.assemble("sovereign_active", sov_active, an["world"], "iso3", "deaths_total", "world"),
+            "na": {**us_u, **ca_u},
+            "nuts2": self.assemble("europe_nuts2", raw["nuts2_df"], an["nuts2"], "geo", "deaths", "nuts2"),
+            "nuts3": self.assemble("europe_nuts3", raw["nuts3_df"], an["nuts3"], "geo", "deaths", "nuts3"),
+        }
 
-    # Mortality-derived empirical MMT recentering per cohort
-    for u_dict in (sov_units, sov_all_units, na_units, nuts2_units, nuts3_units):
-        _recenter_units_to_empirical_mmt(u_dict, st_cache, iso3_viral, us_viral, train_cutoff)
 
-    logger.info("Running canonical evaluation across Sovereign (%d), North America (%d), EU NUTS-2 (%d), EU NUTS-3 (%d)...",
-                len(sov_units), len(na_units), len(nuts2_units), len(nuts3_units))
-    res_sov = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign Weekly (Active)", run_full_benchmarks=True)
-    res_na = _evaluate_cohort_canonical(na_units, train_cutoff, inner_val_start, test_start, "North America (53 US + 10 CA)", run_full_benchmarks=True)
-    res_n2 = _evaluate_cohort_canonical(nuts2_units, train_cutoff, inner_val_start, test_start, "Europe NUTS-2 Provinces", run_full_benchmarks=True)
-    res_n3 = _evaluate_cohort_canonical(nuts3_units, train_cutoff, inner_val_start, test_start, "Europe NUTS-3 Districts", run_full_benchmarks=True)
+def _primary_summary(res_n3: Dict[str, Any], res_na: Dict[str, Any]) -> Dict[str, Any]:
+    vals = list(res_n3["per_unit"].values()) + list(res_na["per_unit"].values())
+    cl = [v["cluster"] for v in vals]
 
-    # Combined NON-OVERLAPPING primary sub-national summary (N = 809: 746 EU NUTS-3 + 63 North America)
-    prim_vals = list(res_n3["per_unit"].values()) + list(res_na["per_unit"].values())
-    prim_crpss = np.array([v["crpss_pct"] for v in prim_vals])
-    prim_rwiss = np.array([v["rwiss_pct"] for v in prim_vals])
-    prim_blup = np.array([v["blup_gain_pp"] for v in prim_vals])
-    b_p_c = _bootstrap_paired_ci_p(prim_crpss, 10000, 101)
-    b_p_w = _bootstrap_paired_ci_p(prim_rwiss, 10000, 102)
-    primary_subnational_summary = {
-        "n_units": len(prim_vals),
-        "n_europe_nuts3": res_n3["n_units"],
-        "n_north_america": res_na["n_units"],
-        "n_countries": res_n3["n_countries"] + 2,
+    def _a(k: str) -> np.ndarray:
+        return np.array([np.nan if v.get(k) is None else float(v[k]) for v in vals], dtype=float)
+
+    c = cluster_bootstrap_mean(_a("crpss_pct"), cl, 5000, 101)
+    w = cluster_bootstrap_mean(_a("rwiss_pct"), cl, 5000, 102)
+    g = cluster_bootstrap_mean(_a("blup_gain_pp"), cl, 5000, 103)
+    p = cluster_bootstrap_mean(_a("crpss_persistence_pct"), cl, 5000, 104)
+    wx = cluster_bootstrap_mean(_a("crpss_observed_on_persistence_weeks_pct") - _a("crpss_persistence_pct"), cl, 5000, 105)
+    m0n = cluster_bootstrap_mean(_a("crpss_m0_vs_naive_pct"), cl, 5000, 106)
+    m4n = cluster_bootstrap_mean(_a("crpss_m4_vs_naive_pct"), cl, 5000, 107)
+    return {
+        "n_units": len(vals), "n_europe_nuts3": res_n3["n_units"], "n_north_america": res_na["n_units"],
+        "n_countries": res_n3["n_countries"] + 2, "n_clusters": c["n_clusters"],
         "n_train_unit_weeks": res_n3["partition"]["n_train_unit_weeks"] + res_na["partition"]["n_train_unit_weeks"],
-        "n_blind_test_cold_unit_weeks": res_n3["partition"]["n_blind_test_cold_unit_weeks"] + res_na["partition"]["n_blind_test_cold_unit_weeks"],
-        "pct_positive_crpss": round(100.0 * float(np.mean(prim_crpss > 0)), 1),
-        "mean_crpss_pct": b_p_c["mean"],
-        "crpss_boot_ci95": b_p_c["ci95"],
-        "crpss_wilcoxon_p_value": b_p_c["wilcoxon_p"],
-        "mean_rwiss_pct": b_p_w["mean"],
-        "rwiss_boot_ci95": b_p_w["ci95"],
-        "mean_blup_gain_pp": round(float(np.mean(prim_blup)), 2),
-        "mean_cov50_pct": round(float(np.mean([v["cov50_pct"] for v in prim_vals])), 1),
-        "mean_cov95_pct": round(float(np.mean([v["cov95_pct"] for v in prim_vals])), 1),
+        "n_test_cold_unit_weeks": res_n3["partition"]["n_test_cold_unit_weeks"] + res_na["partition"]["n_test_cold_unit_weeks"],
+        "pct_positive_crpss": round(100.0 * float(np.mean(_a("crpss_pct") > 0)), 1),
+        "mean_crpss_pct": c["mean"], "crpss_cluster_ci95": c["ci95"], "crpss_cluster_p": c["p_value"],
+        "mean_rwiss_pct": w["mean"], "rwiss_cluster_ci95": w["ci95"],
+        "mean_blup_gain_pp": g["mean"], "blup_gain_cluster_ci95": g["ci95"],
+        "mean_crpss_persistence_pct": p["mean"], "crpss_persistence_cluster_ci95": p["ci95"],
+        "weather_information_gain_pp": wx["mean"], "weather_information_gain_cluster_ci95": wx["ci95"],
+        "mean_crpss_m0_vs_naive_pct": m0n["mean"], "crpss_m0_vs_naive_cluster_ci95": m0n["ci95"],
+        "mean_crpss_m4_vs_naive_pct": m4n["mean"], "crpss_m4_vs_naive_cluster_ci95": m4n["ci95"],
+        "mean_cov50_pct": round(float(np.nanmean(_a("cov50_pct"))), 1),
+        "mean_cov95_pct": round(float(np.nanmean(_a("cov95_pct"))), 1),
+        "mean_cov95_m0_pct": round(float(np.nanmean(_a("cov95_m0_pct"))), 1),
     }
 
-    # Exact analytical 1D & 2D tensor-product DLNM surfaces from fitted models
+
+def _paired_delta(res_a: Dict[str, Any], res_b: Dict[str, Any], seed: int, key: str = "crpss_pct") -> Dict[str, Any]:
+    ks = sorted(set(res_a["per_unit"]) & set(res_b["per_unit"]))
+    d = np.array([res_a["per_unit"][k][key] - res_b["per_unit"][k][key] for k in ks], dtype=float)
+    cl = [res_a["per_unit"][k]["cluster"] for k in ks]
+    return cluster_bootstrap_mean(d, cl, 5000, seed)
+
+
+def run_full_canonical_validation(
+    train_cutoff: str = "2023-10-01",
+    inner_val_start: str = "2022-05-01",
+    test_start: str = "2023-11-15",
+) -> Dict[str, Any]:
+    """Development hold-out evaluation (winters 2023/24 - 2025/26) with weather ladder, LOCO, strata, sensitivities."""
+    raw = load_open_data()
+    st_cache, n_sids, n_cells = build_station_cache(raw)
+    cb = CohortBuilder(raw, st_cache, train_cutoff)
+    coh = cb.core_cohorts()
+    sov_units, na_units, nuts2_units, nuts3_units = coh["sov"], coh["na"], coh["nuts2"], coh["nuts3"]
+
+    logger.info("Evaluating Sovereign (%d), North America (%d), NUTS-2 (%d), NUTS-3 (%d)...", len(sov_units), len(na_units), len(nuts2_units), len(nuts3_units))
+    res_sov = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign Weekly (Active)", True)
+    res_na = _evaluate_cohort_canonical(na_units, train_cutoff, inner_val_start, test_start, "North America (53 US + 10 CA)", True)
+    res_n2 = _evaluate_cohort_canonical(nuts2_units, train_cutoff, inner_val_start, test_start, "Europe NUTS-2 Provinces", True)
+    res_n3 = _evaluate_cohort_canonical(nuts3_units, train_cutoff, inner_val_start, test_start, "Europe NUTS-3 Districts", True)
+    primary = _primary_summary(res_n3, res_na)
+
     comb_units_surf = {**sov_units, **na_units, **nuts2_units}
     comb_fm_surf = {**res_sov["_fitted_models"], **res_na["_fitted_models"], **res_n2["_fitted_models"]}
     dlnm_1d_zones, dlnm_2d_surface = extract_empirical_dlnm_surfaces(comb_units_surf, comb_fm_surf)
 
-    # Layer II: Real Archived Operational NOAA GFS-MEX (53 US States, D+1..D+8) with BC-30 Bias Correction
-    gfsmex_df = fetch_noaa_gfsmex_archived_nwp()
-    nwp_bc30 = run_noaa_gfsmex_bc30_verification(na_units, res_na["_fitted_models"], gfsmex_df, train_cutoff, test_start)
+    gfs_daily = fetch_noaa_gfsmex_daily_localday()
+    wx_ladder = run_weather_information_ladder(na_units, res_na["_fitted_models"], gfs_daily, train_cutoff, test_start)
 
-    # Layer III: 39-Country Leave-One-Country-Out Spatial External Validation
     loco_res = run_loco_spatial_external_validation(sov_units, train_cutoff, test_start)
 
-    # Vulnerable Age & Cause-Specific Strata
-    sov65_u = _assemble_units(sov_active_df.dropna(subset=["deaths_65p"]), anchors_all["world"], "iso3", "deaths_65p", "world")
-    eu85_u = _assemble_units(sov_active_df.dropna(subset=["deaths_85p"]), anchors_all["world"], "iso3", "deaths_85p", "world")
-    ca65_u = _assemble_units(sc_df[sc_df["unit_id"].str.startswith("CA-")].dropna(subset=["deaths_65p"]), anchors_all["ca_provinces"], "unit_id", "deaths_65p", "ca")
-    ca85_u = _assemble_units(sc_df[sc_df["unit_id"].str.startswith("CA-")].dropna(subset=["deaths_85p"]), anchors_all["ca_provinces"], "unit_id", "deaths_85p", "ca")
-    us_pi_u = _assemble_units(us_df.dropna(subset=["pi_deaths"]), anchors_all["us_states"], "unit_id", "pi_deaths", "us")
-    for ud in (sov65_u, eu85_u, ca65_u, ca85_u, us_pi_u):
-        _recenter_units_to_empirical_mmt(ud, st_cache, iso3_viral, us_viral, train_cutoff)
+    an = raw["anchors_all"]
+    sov_active = raw["sov_df"][raw["sov_df"]["is_active_feed"]].copy()
+    sc_ca = raw["sc_df"][raw["sc_df"]["unit_id"].str.startswith("CA-")]
+    sov65_u = cb.assemble("sovereign_65p", sov_active.dropna(subset=["deaths_65p"]), an["world"], "iso3", "deaths_65p", "world")
+    eu85_u = cb.assemble("sovereign_85p", sov_active.dropna(subset=["deaths_85p"]), an["world"], "iso3", "deaths_85p", "world")
+    ca65_u = cb.assemble("canada_65p", sc_ca.dropna(subset=["deaths_65p"]), an["ca_provinces"], "unit_id", "deaths_65p", "ca")
+    ca85_u = cb.assemble("canada_85p", sc_ca.dropna(subset=["deaths_85p"]), an["ca_provinces"], "unit_id", "deaths_85p", "ca")
+    us_pi_u = cb.assemble("us_pneumonia_influenza", raw["us_df"].dropna(subset=["pi_deaths"]), an["us_states"], "unit_id", "pi_deaths", "us")
+
+    def _strat(ud: Dict[str, Any], lbl: str) -> Dict[str, Any]:
+        r = _evaluate_cohort_canonical(ud, train_cutoff, inner_val_start, test_start, lbl, False, run_scenarios=False)
+        return {"n_units": r["n_units"], **r["summary"]}
 
     vulnerable_strata = {
-        "sovereign_all_age": res_sov["summary"],
-        "sovereign_age_65p": _evaluate_cohort_canonical(sov65_u, train_cutoff, inner_val_start, test_start, "Sovereign >= 65y", False)["summary"],
-        "europe_age_85p": _evaluate_cohort_canonical(eu85_u, train_cutoff, inner_val_start, test_start, "Europe >= 85y", False)["summary"],
-        "canada_provinces_age_65p": _evaluate_cohort_canonical(ca65_u, train_cutoff, inner_val_start, test_start, "Canada >= 65y", False)["summary"],
-        "canada_provinces_age_85p": _evaluate_cohort_canonical(ca85_u, train_cutoff, inner_val_start, test_start, "Canada >= 85y", False)["summary"],
-        "north_america_all_cause": res_na["summary"],
-        "us_pneumonia_influenza": _evaluate_cohort_canonical(us_pi_u, train_cutoff, inner_val_start, test_start, "US P&I", False)["summary"],
-        "n_sovereign_65p": len(sov65_u), "n_eu_85p": len(eu85_u), "n_ca_65p": len(ca65_u), "n_ca_85p": len(ca85_u), "n_us_pi": len(us_pi_u),
+        "sovereign_all_age": {"n_units": res_sov["n_units"], **res_sov["summary"]},
+        "sovereign_age_65p": _strat(sov65_u, "Sovereign >= 65y"),
+        "europe_age_85p": _strat(eu85_u, "Europe >= 85y"),
+        "canada_provinces_age_65p": _strat(ca65_u, "Canada >= 65y"),
+        "canada_provinces_age_85p": _strat(ca85_u, "Canada >= 85y"),
+        "north_america_all_cause": {"n_units": res_na["n_units"], **res_na["summary"]},
+        "us_pneumonia_influenza": _strat(us_pi_u, "US P&I"),
     }
 
-    # Sensitivity Suite (6 Pre-Specified Audits)
-    # 1. Multi-decade training depth (2000-2023 full vs 2015-2023 truncated on Europe NUTS-2 & Sovereign)
-    res_n2_2015 = _evaluate_cohort_canonical(nuts2_units, train_cutoff, inner_val_start, test_start, "EU NUTS-2 (2015-2023)", False, min_train_date="2015-01-01")
-    common_n2 = sorted(set(res_n2["per_unit"]) & set(res_n2_2015["per_unit"]))
-    d_hist = np.array([res_n2["per_unit"][k]["crpss_pct"] - res_n2_2015["per_unit"][k]["crpss_pct"] for k in common_n2])
-    hist_depth_sens = {
-        "n_units": len(common_n2),
-        "full_2000_2023_crpss": res_n2["summary"]["mean_crpss_pct"],
-        "trunc_2015_2023_crpss": res_n2_2015["summary"]["mean_crpss_pct"],
-        **_bootstrap_paired_ci_p(d_hist, 10000, 201),
-    }
-
-    # 2. Reporting lag sensitivity (Delta_mort = 2w vs 3w vs 4w on Sovereign)
-    res_sov_l2 = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign lag=2w", False, lag_mort_weeks=2)
-    res_sov_l4 = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign lag=4w", False, lag_mort_weeks=4)
-    c_s_keys = sorted(set(res_sov["per_unit"]) & set(res_sov_l2["per_unit"]) & set(res_sov_l4["per_unit"]))
-    d_l2 = _bootstrap_paired_ci_p(np.array([res_sov_l2["per_unit"][k]["crpss_pct"] - res_sov["per_unit"][k]["crpss_pct"] for k in c_s_keys]), 5000, 202)
-    d_l4 = _bootstrap_paired_ci_p(np.array([res_sov_l4["per_unit"][k]["crpss_pct"] - res_sov["per_unit"][k]["crpss_pct"] for k in c_s_keys]), 5000, 203)
-
-    # 3. Stalled registry inclusion sensitivity (ISR 2024-W46)
-    res_sov_unfilt = _evaluate_cohort_canonical(sov_all_units, train_cutoff, inner_val_start, test_start, "Sovereign Unfiltered", False)
+    res_n2_2015 = _evaluate_cohort_canonical(nuts2_units, train_cutoff, inner_val_start, test_start, "EU NUTS-2 (2015-2023)", False, min_train_date="2015-01-01", run_scenarios=False)
+    res_sov_l2 = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign lag=2w", False, lag_mort_weeks=2, run_scenarios=False)
+    res_sov_l4 = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign lag=4w", False, lag_mort_weeks=4, run_scenarios=False)
+    res_sov_p2 = _evaluate_cohort_canonical(sov_units, train_cutoff, inner_val_start, test_start, "Sovereign pathogen lag=2w", False, lag_pathogen_weeks=2, run_scenarios=False)
+    res_na_p2 = _evaluate_cohort_canonical(na_units, train_cutoff, inner_val_start, test_start, "North America pathogen lag=2w", False, lag_pathogen_weeks=2, run_scenarios=False)
+    sov_all_units = cb.assemble("sovereign_all", raw["sov_df"], an["world"], "iso3", "deaths_total", "world")
+    res_sov_unfilt = _evaluate_cohort_canonical(sov_all_units, train_cutoff, inner_val_start, test_start, "Sovereign Unfiltered", False, run_scenarios=False)
     stalled_ids = sorted(set(res_sov_unfilt["per_unit"]) - set(res_sov["per_unit"]))
 
-    # 4. CAMS PM2.5 winter inversion co-exposure sensitivity (82 hubs)
     cams_p = GLOBAL_CACHE_DIR / "openmeteo_cams_pm25.parquet"
     cams_df = pd.read_parquet(cams_p) if cams_p.exists() else pd.DataFrame()
     pm25_sens = run_cams_pm25_sensitivity(sov_units, na_units, {**res_sov["_fitted_models"], **res_na["_fitted_models"]}, cams_df, train_cutoff, test_start)
+    noise_sens = run_temperature_noise_sensitivity(sov_units, res_sov["_fitted_models"], train_cutoff, test_start)
 
-    # 5. Controlled meteorological error-propagation sensitivity curve (0..4.5 deg C)
-    err_prop_sov = run_meteorological_error_propagation_sensitivity(sov_units, res_sov["_fitted_models"], train_cutoff, test_start)
-
-    # Strip private _fitted_models before JSON serialization
     for r_obj in (res_sov, res_na, res_n2, res_n3):
         r_obj.pop("_fitted_models", None)
 
     out_payload = {
-        "schema_version": "6.0-lancet-canonical-nb2-reml",
+        "schema_version": "7.0-development-holdout",
         "generated_at": pd.Timestamp.utcnow().isoformat(),
-        "primary_subnational_809": primary_subnational_summary,
+        "evaluation_role": "development hold-out (winters 2023/24 - 2025/26; used during model development)",
+        "primary_subnational_809": primary,
         "tier1_sovereign_weekly": res_sov,
         "tier2a_north_america": res_na,
         "tier2b_europe_nuts2": res_n2,
         "tier3_europe_nuts3_districts": res_n3,
+        "assembly_attrition": cb.attrition,
         "dlnm_1d_curves_by_zone": dlnm_1d_zones,
         "dlnm_2d_empirical_surface": dlnm_2d_surface,
-        "noaa_gfsmex_bc30_verification": nwp_bc30,
+        "weather_information_ladder_us": wx_ladder,
         "loco_spatial_external_validation": loco_res,
         "vulnerable_strata": vulnerable_strata,
         "sensitivity_suite": {
-            "historical_depth_2000_vs_2015_eu_nuts2": hist_depth_sens,
-            "reporting_lag_2w_vs_3w_sovereign": d_l2,
-            "reporting_lag_4w_vs_3w_sovereign": d_l4,
-            "bc30_vs_raw_gfs_d7_us53": nwp_bc30["bc30_vs_raw_d7_delta_crpss_pp"],
+            "historical_depth_2000_vs_2015_eu_nuts2": {
+                "full_crpss": res_n2["summary"]["mean_crpss_pct"], "trunc_2015_crpss": res_n2_2015["summary"]["mean_crpss_pct"],
+                **_paired_delta(res_n2, res_n2_2015, 201)},
+            "mortality_lag_2w_vs_3w_sovereign": _paired_delta(res_sov_l2, res_sov, 202),
+            "mortality_lag_4w_vs_3w_sovereign": _paired_delta(res_sov_l4, res_sov, 203),
+            "pathogen_lag_2w_vs_1w_sovereign": _paired_delta(res_sov_p2, res_sov, 204),
+            "pathogen_lag_2w_vs_1w_north_america": _paired_delta(res_na_p2, res_na, 205),
             "cams_pm25_coexposure": pm25_sens,
             "stalled_registry_sensitivity": {
-                "n_unfiltered": res_sov_unfilt["n_units"],
-                "stalled_countries": stalled_ids,
+                "n_unfiltered": res_sov_unfilt["n_units"], "stalled_countries": stalled_ids,
                 "unfiltered_mean_crpss_pct": res_sov_unfilt["summary"]["mean_crpss_pct"],
                 "delta_vs_active_pp": round(res_sov_unfilt["summary"]["mean_crpss_pct"] - res_sov["summary"]["mean_crpss_pct"], 2),
                 "stalled_per_unit": {k: res_sov_unfilt["per_unit"][k] for k in stalled_ids},
             },
-            "meteorological_error_propagation_sovereign": err_prop_sov,
+            "temperature_noise_sovereign": noise_sens,
         },
         "data_inventory": {
-            "n_primary_subnational_units": primary_subnational_summary["n_units"],
-            "n_europe_nuts3_districts": res_n3["n_units"],
-            "n_north_america_jurisdictions": res_na["n_units"],
-            "n_europe_nuts2_provinces": res_n2["n_units"],
-            "n_sovereign_active_countries": res_sov["n_units"],
-            "n_wmo_stations_fused": len(all_sids),
-            "n_nasa_power_merra2_cells": len(nasa_map),
-            "n_eurostat_subnational_demo_regions": len(eu_demo),
-            "n_us_census_elderly_jurisdictions": len(us_census_el),
-            "n_statcan_elderly_provinces": len(ca_census_el),
-            "n_noaa_gfsmex_us_jurisdictions": nwp_bc30["n_units"],
+            "n_primary_subnational_units": primary["n_units"],
+            "n_europe_nuts3_districts": res_n3["n_units"], "n_north_america_jurisdictions": res_na["n_units"],
+            "n_europe_nuts2_provinces": res_n2["n_units"], "n_sovereign_active_countries": res_sov["n_units"],
+            "n_wmo_stations_fused": n_sids, "n_nasa_power_merra2_cells": n_cells,
+            "n_eurostat_subnational_demo_regions": len(raw["eu_demo"]),
+            "n_us_census_elderly_jurisdictions": len(raw["us_census_el"]), "n_statcan_elderly_provinces": len(raw["ca_census_el"]),
+            "n_gfsmex_us_jurisdictions": wx_ladder.get("n_units", 0), "n_gfsmex_daily_rows": int(len(gfs_daily)),
             "n_cams_pm25_hubs": pm25_sens["n_hubs_tested"],
-            "eurostat_train_start": str(nuts3_df["time_str"].min()),
-            "statcan_train_start": str(sc_df["time_key"].min()),
-            "us_cdc_train_start": str(us_df["time_key"].min()),
-            "who_flunet_train_start": str(flunet_df["time_key"].min()),
-            "latest_sovereign_week": str(sov_active_df["time_key"].max()),
+            "eurostat_train_start": str(raw["nuts3_df"]["time_str"].min()),
+            "statcan_train_start": str(raw["sc_df"]["time_key"].min()),
+            "us_cdc_train_start": str(raw["us_df"]["time_key"].min()),
+            "who_flunet_train_start": str(raw["flunet_df"]["time_key"].min()),
+            "latest_sovereign_week": str(sov_active["time_key"].max()),
         },
     }
     GLOBAL_VAL_PATH.parent.mkdir(parents=True, exist_ok=True)
-    GLOBAL_VAL_PATH.write_text(json.dumps(out_payload, indent=2, ensure_ascii=False), encoding="utf-8")
-    logger.info("Saved canonical validation payload to %s", GLOBAL_VAL_PATH)
+    GLOBAL_VAL_PATH.write_text(json.dumps(out_payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    logger.info("Saved development hold-out payload to %s", GLOBAL_VAL_PATH)
     return out_payload
+
+
+GLOBAL_REPL_PATH = DATA_CACHE_DIR / "global_temporal_replication.json"
+
+
+def run_temporal_replication(
+    train_cutoff: str = "2016-10-01",
+    inner_val_start: str = "2015-05-01",
+    test_start: str = "2016-11-15",
+    test_end: str = "2020-02-29",
+) -> Dict[str, Any]:
+    """Untouched temporal replication with the frozen specification: all cutoff-dependent quantities (MMT, cold
+    range, humidity quantiles, surveillance normalisation, Stage-1/Stage-2 parameters, tuning) are recomputed with
+    data before 2016-10-01, and winters 2016/17 - 2019/20 (ending before the pandemic) are scored."""
+    raw = load_open_data()
+    st_cache, _, _ = build_station_cache(raw)
+    cb = CohortBuilder(raw, st_cache, train_cutoff)
+    coh = cb.core_cohorts()
+    kw = dict(test_end=test_end)
+    res_sov = _evaluate_cohort_canonical(coh["sov"], train_cutoff, inner_val_start, test_start, "Sovereign (replication)", True, **kw)
+    res_na = _evaluate_cohort_canonical(coh["na"], train_cutoff, inner_val_start, test_start, "North America (replication)", True, **kw)
+    res_n2 = _evaluate_cohort_canonical(coh["nuts2"], train_cutoff, inner_val_start, test_start, "Europe NUTS-2 (replication)", True, **kw)
+    res_n3 = _evaluate_cohort_canonical(coh["nuts3"], train_cutoff, inner_val_start, test_start, "Europe NUTS-3 (replication)", True, **kw)
+    primary = _primary_summary(res_n3, res_na)
+    loco_rep = run_loco_spatial_external_validation(coh["sov"], train_cutoff, test_start, test_end=test_end)
+    for r_obj in (res_sov, res_na, res_n2, res_n3):
+        r_obj.pop("_fitted_models", None)
+    payload = {
+        "schema_version": "7.0-temporal-replication",
+        "generated_at": pd.Timestamp.utcnow().isoformat(),
+        "evaluation_role": "untouched temporal replication (frozen specification; winters 2016/17 - 2019/20)",
+        "primary_subnational": primary,
+        "tier1_sovereign_weekly": res_sov,
+        "tier2a_north_america": res_na,
+        "tier2b_europe_nuts2": res_n2,
+        "tier3_europe_nuts3_districts": res_n3,
+        "loco_spatial_external_validation": loco_rep,
+        "assembly_attrition": cb.attrition,
+    }
+    GLOBAL_REPL_PATH.write_text(json.dumps(payload, indent=2, ensure_ascii=False, default=str), encoding="utf-8")
+    logger.info("Saved temporal replication payload to %s", GLOBAL_REPL_PATH)
+    return payload

@@ -1787,6 +1787,103 @@ def fetch_noaa_gfsmex_archived_nwp(
     return existing_df
 
 
+def fetch_noaa_gfsmex_daily_localday(
+    start_ts: str = "2023-09-01T00:00Z",
+    end_ts: str = "2026-12-22T00:00Z",
+    station_map: Optional[Dict[str, str]] = None,
+    force: bool = False,
+) -> pd.DataFrame:
+    """Archived operational NOAA NCEP GFS-MEX 00 UTC MOS guidance converted to local-day daily forecasts.
+
+    MEX projections from a 00 UTC run on calendar date R are valid every 12 h from +24 h to +192 h. In all US time
+    zones 12 UTC falls in the local night (minimum) and 00 UTC in the local late afternoon or evening (maximum).
+    Local day D = R + L (lead L = 1..7) therefore takes Tmin = n_x at +(12 + 24 L) h and Tmax = n_x at +(24 + 24 L) h.
+    Day R itself has no minimum projection and is not used. Daily mean temperature is (Tmax + Tmin) / 2 and dew
+    point is the mean of the two synoptic values. Raw MOS rows are cached so the construction is auditable.
+
+    Returns columns: unit_id, station, run_date, date (valid local day), lead_d, tavg, tmin, tmax, qv2m.
+    """
+    _ensure_dirs()
+    raw_path = GLOBAL_CACHE_DIR / "noaa_gfsmex_raw_mos_00z.parquet"
+    out_path = GLOBAL_CACHE_DIR / "noaa_gfsmex_daily_localday.parquet"
+    if out_path.exists() and not force:
+        return pd.read_parquet(out_path)
+
+    st_map = station_map or NOAA_GFSMEX_US_53_STATIONS
+    raw_parts: List[pd.DataFrame] = []
+    have: set = set()
+    if raw_path.exists():
+        raw_prev = pd.read_parquet(raw_path)
+        have = set(raw_prev["unit_id"].unique())
+        raw_parts.append(raw_prev)
+    missing = [(uid, st) for uid, st in sorted(st_map.items()) if uid not in have]
+    for idx, (uid, st_code) in enumerate(missing):
+        if idx > 0:
+            time.sleep(1.7)
+        txt = None
+        for attempt in range(4):
+            try:
+                r = requests.get(
+                    IEM_MOS_URL,
+                    params={"station": st_code, "model": "MEX", "sts": start_ts, "ets": end_ts, "format": "csv"},
+                    timeout=60,
+                )
+                if r.status_code == 200 and len(r.text) > 400 and "Too many requests" not in r.text[:120]:
+                    txt = r.text
+                    break
+                time.sleep(3.5 * (attempt + 1))
+            except Exception:
+                time.sleep(2.5 * (attempt + 1))
+        if not txt:
+            logger.warning("NOAA GFS-MEX raw fetch skipped %s (%s)", uid, st_code)
+            continue
+        try:
+            raw = pd.read_csv(io.StringIO(txt), usecols=["runtime", "ftime", "n_x", "tmp", "dpt"], low_memory=False)
+        except Exception as exc:
+            logger.warning("NOAA GFS-MEX raw parse error %s: %s", uid, exc)
+            continue
+        raw["unit_id"] = str(uid)
+        raw["station"] = str(st_code)
+        raw_parts.append(raw)
+    if not raw_parts:
+        return pd.DataFrame()
+    raw_all = pd.concat(raw_parts, ignore_index=True).drop_duplicates(subset=["unit_id", "runtime", "ftime"], keep="last")
+    raw_all.to_parquet(raw_path, index=False)
+
+    df = raw_all.copy()
+    df["runtime_dt"] = pd.to_datetime(df["runtime"], errors="coerce")
+    df["ftime_dt"] = pd.to_datetime(df["ftime"], errors="coerce")
+    df = df.dropna(subset=["runtime_dt", "ftime_dt"])
+    df = df[df["runtime_dt"].dt.hour == 0].copy()
+    df["h"] = ((df["ftime_dt"] - df["runtime_dt"]).dt.total_seconds() / 3600.0).round().astype(int)
+    for c in ("n_x", "tmp", "dpt"):
+        df[c] = (pd.to_numeric(df[c], errors="coerce") - 32.0) * (5.0 / 9.0)
+    df["run_date"] = df["runtime_dt"].dt.normalize()
+    df = df.drop_duplicates(subset=["unit_id", "run_date", "h"], keep="last")
+    df["tx"] = df["n_x"].where(np.isfinite(df["n_x"]), df["tmp"])
+    mn = df[(df["h"] % 24 == 12) & (df["h"] >= 36)].copy()
+    mn["lead_d"] = (mn["h"] - 12) // 24
+    mx = df[(df["h"] % 24 == 0) & (df["h"] >= 48)].copy()
+    mx["lead_d"] = (mx["h"] - 24) // 24
+    out = mn[["unit_id", "station", "run_date", "lead_d", "tx", "dpt"]].rename(columns={"tx": "tmin", "dpt": "dpt_min"}).merge(
+        mx[["unit_id", "run_date", "lead_d", "tx", "dpt"]].rename(columns={"tx": "tmax", "dpt": "dpt_max"}),
+        on=["unit_id", "run_date", "lead_d"], how="inner",
+    )
+    out = out[out["lead_d"].between(1, 7)].dropna(subset=["tmin", "tmax"]).copy()
+    out["date"] = out["run_date"] + pd.to_timedelta(out["lead_d"], unit="D")
+    out["tavg"] = 0.5 * (out["tmin"] + out["tmax"])
+    tdew = out[["dpt_min", "dpt_max"]].mean(axis=1).fillna(out["tmin"] - 1.0)
+    out["qv2m"] = dewpoint_to_qv2m_gkg(tdew.to_numpy(dtype=float), elev_m=80.0)
+    out["lead_d"] = out["lead_d"].astype(int)
+    out["run_date"] = out["run_date"].dt.strftime("%Y-%m-%d")
+    out["date"] = out["date"].dt.strftime("%Y-%m-%d")
+    out = out[["unit_id", "station", "run_date", "date", "lead_d", "tavg", "tmin", "tmax", "qv2m"]]
+    out = out.sort_values(["unit_id", "lead_d", "date"]).reset_index(drop=True)
+    out.to_parquet(out_path, index=False)
+    logger.info("GFS-MEX local-day daily forecasts: %d rows across %d jurisdictions.", len(out), out["unit_id"].nunique())
+    return out
+
+
 def fetch_us_census_state_elderly_share(force: bool = False) -> Dict[str, float]:
     """Fetch official pre-holdout (2022) US Census resident population share aged >= 65 years by state."""
     _ensure_dirs()

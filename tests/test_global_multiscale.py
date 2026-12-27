@@ -8,11 +8,17 @@ from artic.engine import (
     LAG_BASIS_28D,
     _build_causal_pathogen_lookups,
     _nb2_params_from_mean_sd,
+    apply_weather_scenario,
+    cluster_bootstrap_mean,
     cold_exposure_basis,
     crps_nb2,
     fit_reml_mvmeta_blup,
+    naive_climatology_forecast,
     nb2_intervals_and_pit,
     nb2_log_score_skill,
+    persistence_scenario,
+    spatial_cluster_id,
+    weekly_weather_scenario_deltas,
     wis_nb2_decomposition,
 )
 
@@ -90,3 +96,53 @@ def test_causal_pathogen_lookup_ignores_future_spike():
     _, us_a = _build_causal_pathogen_lookups(df_a, pd.DataFrame(), pd.DataFrame())
     _, us_b = _build_causal_pathogen_lookups(df_b, pd.DataFrame(), pd.DataFrame())
     assert abs(us_a["US-NY"]["2023-W50"] - us_b["US-NY"]["2023-W50"]) < 1e-9
+
+
+def _toy_daily(n_days: int = 120, seed: int = 0):
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range("2024-01-01", periods=n_days, freq="D")  # 2024-01-01 is a Monday
+    t = 5.0 + 4.0 * np.sin(np.arange(n_days) / 9.0) + rng.normal(0, 1.5, n_days)
+    q = 4.0 + 0.3 * rng.normal(size=n_days)
+    return {"date": dates, "tavg": t.astype(np.float32), "qv2m": q.astype(np.float32)}
+
+
+def test_weather_scenario_identity_gives_zero_delta_and_persistence_does_not():
+    daily = _toy_daily()
+    clim = {"mmt_c": 18.0, "cold_scale_c": 20.0, "q35_gkg": 4.2}
+    weeks = [pd.Timestamp("2024-02-05"), pd.Timestamp("2024-03-04")]
+    ident = weekly_weather_scenario_deltas(daily, clim, weeks, lambda ws, t, q, tp, qp: (t, q))
+    assert len(ident) == 2 and all(np.allclose(v, 0.0) for v in ident.values())
+    pers = weekly_weather_scenario_deltas(daily, clim, weeks, persistence_scenario)
+    assert any(np.abs(v[:6]).sum() > 1e-6 for v in pers.values())
+    df = pd.DataFrame({"date": weeks, **{c: [0.1, 0.1] for c in ("cb_00", "cb_01", "cb_02", "cb_10", "cb_11", "cb_12", "dry_qv", "shock21")}})
+    df_s, vm = apply_weather_scenario(df, pers)
+    assert vm.all() and (df_s[["cb_00", "cb_10"]].to_numpy() >= 0.0).all()
+
+
+def test_colder_scenario_increases_cold_crossbasis():
+    daily = _toy_daily()
+    clim = {"mmt_c": 18.0, "cold_scale_c": 20.0, "q35_gkg": 4.2}
+    d = weekly_weather_scenario_deltas(daily, clim, [pd.Timestamp("2024-02-05")], lambda ws, t, q, tp, qp: (t - 5.0, q))
+    v = next(iter(d.values()))
+    assert v[0] > 0 and v[1] > 0, "5 C colder target week must raise acute and sub-acute linear cold terms"
+
+
+def test_cluster_bootstrap_is_wider_than_unit_bootstrap_under_clustering():
+    rng = np.random.default_rng(1)
+    cl = np.repeat([f"C{i}" for i in range(10)], 50)
+    vals = np.repeat(rng.normal(5.0, 4.0, 10), 50) + rng.normal(0, 0.5, 500)
+    cb = cluster_bootstrap_mean(vals, list(cl), 3000, 1)
+    idx = rng.integers(0, 500, size=(3000, 500))
+    ub = np.percentile(vals[idx].mean(axis=1), [2.5, 97.5])
+    assert (cb["ci95"][1] - cb["ci95"][0]) > 3.0 * (ub[1] - ub[0])
+    assert cb["n_clusters"] == 10
+    assert spatial_cluster_id("US-NY", "US") == "US-MA" and spatial_cluster_id("FR101", "FR") == "FR"
+
+
+def test_naive_climatology_uses_only_past_years():
+    dt = pd.DatetimeIndex(pd.date_range("2012-01-02", periods=52 * 8, freq="7D"))
+    y = np.full(len(dt), 100.0)
+    y[dt.year == 2019] = 10000.0  # future spike must not leak into 2018 forecasts
+    te = np.asarray(dt.year == 2018)
+    mu, sd, ok = naive_climatology_forecast(dt, y, te)
+    assert ok[te].all() and np.allclose(mu[te], 100.0)
