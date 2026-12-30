@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "artic"
+name = "arctic"
 version = "1.0.0"
-description = "ARTIC (Assessment of Respiratory and Thermal Impact from Cold): Two-stage distributed-lag biophysical and respiratory-pathogen probabilistic excess-mortality forecasting framework."
+description = "ARCTIC (Assessment of Respiratory, Climatic, and Thermal Impact from Cold): Two-stage distributed-lag biophysical and respiratory-pathogen probabilistic excess-mortality forecasting framework."
 readme = "README.md"
 requires-python = ">=3.10"
 license = {text = "MIT"}
@@ -25,8 +25,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/jonugos/artic"
-Repository = "https://github.com/jonugos/artic"
+Homepage = "https://github.com/jonugos/arctic"
+Repository = "https://github.com/jonugos/arctic"
 
 [tool.setuptools.packages.find]
 where = ["src"]

@@ -1,4 +1,4 @@
-"""Public repository hygiene tests for ARTIC v1.0.0: zero PII, zero banned legacy/AI-slop tokens, strict ASCII."""
+"""Public repository hygiene tests for ARCTIC v1.0.0: zero PII, zero banned legacy/AI-slop tokens, strict ASCII."""
 
 from pathlib import Path
 

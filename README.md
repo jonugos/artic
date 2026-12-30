@@ -1,12 +1,12 @@
-# ARTIC: Assessment of Respiratory and Thermal Impact from Cold
+# ARCTIC: Assessment of Respiratory, Climatic, and Thermal Impact from Cold
 
 Open-source multi-scale probabilistic forecasting framework for cold- and respiratory-related excess mortality across sub-national districts, provinces, states, and sovereign nations.
 
-*(Aligned in international English as **ARTIC: Assessment of Respiratory and Thermal Impact from Cold**, paired with the sister heat-mortality framework **PYRA: Predictive Yield & Risk Assessment for Heat**.)*
+*(Aligned in international English as **ARCTIC: Assessment of Respiratory, Climatic, and Thermal Impact from Cold**, paired with the sister heat-mortality framework **PYRA: Predictive Yield & Risk Assessment for Heat**.)*
 
 ## Frozen Evaluation Specification & Dual-Era Validation
 
-All validation results for Paper 1 are anchored to the frozen model specification tagged **`spec-freeze-v1.0.0`** (commit `ca69248303f6fd5e15b310481955605d43167a9f`):
+All validation results for Paper 1 are anchored to the frozen model specification tagged **`spec-freeze-v1.0.0`** (commit `ca69248303f6fd5e15b310481955605d43167a9f`, tagged prior to aligning the acronym spelling from `ARTIC` to `ARCTIC` with zero algorithmic or numerical changes):
 
 - **Untouched Pre-Pandemic Temporal Replication (`2016/17 - 2019/20`, `scripts/04_run_temporal_replication.py`):** Primary non-overlapping sub-national cohort `N = 1,027` (`964` EU NUTS-3 + `63` North America; `45` spatial clusters; `65,728` test cold unit-weeks) achieved **CRPSS = +14.96%** (cluster-bootstrap 95% CI `13.82 - 16.22`, `p = 0.0002`, `98.1%` positive, 95% PI coverage `95.1%`), with 39-country LOCO transfer **+19.13%** (`37/39` positive).
 - **Post-Pandemic Development Hold-Out (`2023/24 - 2025/26`, `scripts/02_run_multiscale_validation.py`):** Primary non-overlapping sub-national cohort `N = 809` (`746` EU NUTS-3 + `63` North America; `43` clusters; `42,302` test cold unit-weeks) achieved **CRPSS = +9.18%** (`7.59 - 10.94`, `p = 0.0002`, `87.1%` positive, 95% PI coverage `95.9%`), with 39-country LOCO transfer **+14.15%** (`35/39` positive).
@@ -14,7 +14,7 @@ All validation results for Paper 1 are anchored to the frozen model specificatio
 
 ## Methodological Architecture
 
-ARTIC implements a canonical two-stage epidemiological forecasting model driven exclusively by openly accessible, continuously updated public surveillance and meteorological repositories:
+ARCTIC implements a canonical two-stage epidemiological forecasting model driven exclusively by openly accessible, continuously updated public surveillance and meteorological repositories:
 
 1. **Multi-Decade Open Data Integration (`2000 - 2026`):**
    - **Mortality Surveillance (Weekly):** Eurostat (`demo_r_mwk3_t` NUTS-3 districts, `demo_r_mwk2_ts` NUTS-2 regions, `demo_r_mwk_05` national and age-stratified `>= 65y` / `>= 85y`, `2000 - 2026`), Statistics Canada (`13-10-0768-01`, `2010 - 2026`), US CDC/NCHS (`3yf8-kanr` + `r8kw-7aab` 53 jurisdictions, `2014 - 2026`), and OECD STMF (`2015 - 2026`).
